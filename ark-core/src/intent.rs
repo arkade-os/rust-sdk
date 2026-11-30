@@ -888,10 +888,16 @@ mod tests {
         no_prevout.inputs[1].witness_utxo = None;
         assert!(verify_proof_commitment(&no_prevout, &encoded).is_err());
 
-        let mut no_outputs = intent.proof;
+        let mut no_outputs = intent.proof.clone();
         no_outputs.unsigned_tx.output.clear();
         no_outputs.outputs.clear();
         assert!(verify_proof_commitment(&no_outputs, &encoded).is_err());
+
+        // Only the message input: nothing commits to a real VTXO.
+        let mut one_input = intent.proof;
+        one_input.unsigned_tx.input.truncate(1);
+        one_input.inputs.truncate(1);
+        assert!(verify_proof_commitment(&one_input, &encoded).is_err());
     }
 
     #[test]
