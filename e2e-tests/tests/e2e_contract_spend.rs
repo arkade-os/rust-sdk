@@ -13,7 +13,6 @@ use ark_client::wallet::OnchainWallet;
 use ark_client::Client;
 use ark_client::ContractSpendOptions;
 use ark_client::ExternalSigner;
-use ark_client::InMemorySwapStorage;
 use ark_core::contract::SpendPathKind;
 use ark_core::contract::VhtlcContract;
 use ark_core::contract::VhtlcV2Contract;
@@ -618,6 +617,74 @@ pub async fn e2e_contract_exit_v2_unilateral_refund_without_receiver() {
     verify_consensus(&tx, &prevouts);
 }
 
+/// The receiver claims offchain, then unilaterally exits the claimed VTXO. The claim is an ancestor
+/// of that VTXO, so the exit only works if its on-chain witness carries the preimage.
+#[tokio::test]
+#[ignore]
+pub async fn e2e_contract_claimed_vtxo_unilateral_exit() {
+    init_tracing();
+
+    let f = Fixture::set_up(Setup::v2(unexpired_refund_locktime())).await;
+
+    f.bob
+        .send_contract_vtxos(
+            &[f.outpoint.outpoint],
+            f.receiver_payout,
+            ContractSpendOptions {
+                preimage: Some(f.preimage),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.wait_for_payout(f.receiver_payout).await;
+    wait_until_balance!(&f.bob, confirmed: Amount::ZERO, pre_confirmed: VHTLC_AMOUNT);
+
+    let branches = f.bob.build_unilateral_exit_trees().await.unwrap();
+    assert!(
+        branches
+            .iter()
+            .flatten()
+            .flat_map(|tx| &tx.input)
+            .any(|input| input.witness.iter().any(|item| item == f.preimage)),
+        "expected the exit tree to reveal the preimage"
+    );
+    // Once the first node confirms, arkd publishes its own copies of the checkpoint and ark
+    // transactions. So check the client's copies here instead of relying on the broadcast below.
+    for branch in &branches {
+        verify_virtual_txs(branch);
+    }
+    f.broadcast_exit_branches(&f.bob, &f.bob_wallet, &branches)
+        .await;
+
+    wait_until_balance!(&f.bob, confirmed: Amount::ZERO, pre_confirmed: Amount::ZERO);
+
+    f.skip_exit_delay(&f.bob).await;
+    let (tx, prevouts) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match f
+                .bob
+                .create_send_on_chain_transaction(onchain_address(), VHTLC_AMOUNT - EXIT_FEE)
+                .await
+            {
+                Ok(result) => return result,
+                Err(err) => {
+                    tracing::debug!("waiting for the exited VTXO: {err:#}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the exited VTXO never became spendable");
+    assert_eq!(prevouts.len(), 1);
+    assert_eq!(
+        prevouts[0].script_pubkey,
+        f.receiver_payout.to_p2tr_script_pubkey()
+    );
+    verify_consensus(&tx, &prevouts);
+}
+
 /// Signs with a keypair the spending wallet does not hold.
 struct KeypairSigner(Keypair);
 
@@ -659,9 +726,9 @@ impl Setup {
 /// as the receiver. Both bob and carol track the contract.
 struct Fixture {
     regtest: Arc<Regtest>,
-    bob: Client<Regtest, Wallet, InMemorySwapStorage>,
+    bob: Client<Regtest, Wallet>,
     bob_wallet: Arc<Wallet>,
-    carol: Client<Regtest, Wallet, InMemorySwapStorage>,
+    carol: Client<Regtest, Wallet>,
     carol_wallet: Arc<Wallet>,
     grpc_client: ark_grpc::Client,
     introspector: IntrospectorClient,
@@ -795,35 +862,15 @@ impl Fixture {
     }
 
     /// Put the VHTLC on-chain, fee-bumping through `client`'s on-chain wallet.
-    async fn unroll(&self, client: &Client<Regtest, Wallet, InMemorySwapStorage>, wallet: &Wallet) {
-        let onchain = client.get_onchain_address().unwrap();
-        for _ in 0..3 {
-            self.regtest
-                .faucet_fund(&onchain, Amount::from_sat(100_000))
-                .await;
-        }
-        self.regtest.mine(1).await;
-        wallet.sync().await.unwrap();
-
+    async fn unroll(&self, client: &Client<Regtest, Wallet>, wallet: &Wallet) {
         let branches = client
             .build_contract_exit_trees(&[self.outpoint.outpoint])
             .await
             .unwrap();
         assert!(!branches.is_empty());
 
-        for branch in &branches {
-            while let Some(txid) = client
-                .broadcast_next_unilateral_exit_node(branch)
-                .await
-                .unwrap()
-            {
-                tracing::info!(%txid, "broadcast exit tree node");
-                // The next node spends this one's P2A output, so it needs a confirmation.
-                self.regtest.mine(1).await;
-                wallet.sync().await.unwrap();
-            }
-        }
-        self.regtest.mine(1).await;
+        self.broadcast_exit_branches(client, wallet, &branches)
+            .await;
 
         // Once arkd sees it on-chain, an unrolled VHTLC can no longer be spent offchain.
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -847,12 +894,40 @@ impl Fixture {
         assert!(format!("{err:#}").contains("is unrolled"), "{err:#}");
     }
 
-    /// Build the on-chain exit transaction as if the exit delay had passed.
-    async fn exit_tx(
+    /// Broadcast and confirm every node of `branches`, fee-bumping through `client`'s on-chain
+    /// wallet.
+    async fn broadcast_exit_branches(
         &self,
-        client: &Client<Regtest, Wallet, InMemorySwapStorage>,
-        options: ContractSpendOptions<'_>,
-    ) -> (Transaction, Vec<TxOut>) {
+        client: &Client<Regtest, Wallet>,
+        wallet: &Wallet,
+        branches: &[Vec<Transaction>],
+    ) {
+        let onchain = client.get_onchain_address().unwrap();
+        for _ in 0..3 {
+            self.regtest
+                .faucet_fund(&onchain, Amount::from_sat(100_000))
+                .await;
+        }
+        self.regtest.mine(1).await;
+        wallet.sync().await.unwrap();
+
+        for branch in branches {
+            while let Some(txid) = client
+                .broadcast_next_unilateral_exit_node(branch)
+                .await
+                .unwrap()
+            {
+                tracing::info!(%txid, "broadcast exit tree node");
+                // The next node spends this one's P2A output, so it needs a confirmation.
+                self.regtest.mine(1).await;
+                wallet.sync().await.unwrap();
+            }
+        }
+        self.regtest.mine(1).await;
+    }
+
+    /// Make the client see on-chain outputs as old enough for the exit delay.
+    async fn skip_exit_delay(&self, client: &Client<Regtest, Wallet>) {
         let delay = client.server_info().await.unwrap().unilateral_exit_delay;
         match delay.to_relative_lock_time().unwrap() {
             relative::LockTime::Blocks(blocks) => {
@@ -864,6 +939,15 @@ impl Fixture {
                     .set_outpoint_blocktime_offset(u64::from(time.value()) * 512);
             }
         }
+    }
+
+    /// Build the on-chain exit transaction as if the exit delay had passed.
+    async fn exit_tx(
+        &self,
+        client: &Client<Regtest, Wallet>,
+        options: ContractSpendOptions<'_>,
+    ) -> (Transaction, Vec<TxOut>) {
+        self.skip_exit_delay(client).await;
 
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -942,9 +1026,39 @@ fn onchain_address() -> bitcoin::Address {
         .unwrap()
 }
 
+/// Verify every transaction in an exit branch which spends another one in the same branch. That
+/// leaves out only the transaction that spends the commitment transaction.
+fn verify_virtual_txs(branch: &[Transaction]) {
+    let mut verified = 0;
+    for tx in branch {
+        let prevouts = tx
+            .input
+            .iter()
+            .filter_map(|input| {
+                let parent = branch
+                    .iter()
+                    .find(|parent| parent.compute_txid() == input.previous_output.txid)?;
+                Some(parent.output[input.previous_output.vout as usize].clone())
+            })
+            .collect::<Vec<_>>();
+
+        if !prevouts.is_empty() {
+            verify_witnesses(tx, &prevouts);
+            verified += 1;
+        }
+    }
+    assert_eq!(verified, branch.len() - 1);
+}
+
+/// Check an exit transaction which drains the VHTLC amount: its witnesses and its payout.
+fn verify_consensus(tx: &Transaction, prevouts: &[TxOut]) {
+    verify_witnesses(tx, prevouts);
+    assert_eq!(tx.output[0].value, VHTLC_AMOUNT - EXIT_FEE);
+}
+
 /// Run every input through libbitcoinconsensus, which checks the witness against the leaf,
 /// including the CSV against the input's sequence.
-fn verify_consensus(tx: &Transaction, prevouts: &[TxOut]) {
+fn verify_witnesses(tx: &Transaction, prevouts: &[TxOut]) {
     assert_eq!(tx.input.len(), prevouts.len());
     let spent_outputs = prevouts
         .iter()
@@ -965,5 +1079,4 @@ fn verify_consensus(tx: &Transaction, prevouts: &[TxOut]) {
         )
         .expect("valid input");
     }
-    assert_eq!(tx.output[0].value, VHTLC_AMOUNT - EXIT_FEE);
 }
