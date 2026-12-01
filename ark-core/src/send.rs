@@ -371,7 +371,6 @@ pub fn build_offchain_transactions(
             },
             bytes,
         );
-        unsigned_ark_psbt.inputs[i].witness_script = Some(spend_script.clone());
     }
 
     Ok(OffchainTransactions {
@@ -493,7 +492,6 @@ fn build_checkpoint_psbt(
         },
         bytes,
     );
-    unsigned_checkpoint_psbt.inputs[0].witness_script = Some(vtxo_spend_script.clone());
 
     Ok((unsigned_checkpoint_psbt, checkpoint_spend_info))
 }

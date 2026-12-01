@@ -1,6 +1,8 @@
+use crate::Error;
 use bitcoin::hashes::sha256;
 use bitcoin::hashes::Hash;
 use bitcoin::opcodes::all::*;
+use bitcoin::psbt;
 use bitcoin::script::Instruction;
 use bitcoin::taproot::TaprootSpendInfo;
 use bitcoin::ScriptBuf;
@@ -69,6 +71,18 @@ pub fn tr_script_pubkey(spend_info: &TaprootSpendInfo) -> ScriptBuf {
         .push_opcode(OP_PUSHNUM_1)
         .push_slice(output_key.serialize())
         .into_script()
+}
+
+/// The leaf script a Taproot script-path PSBT input is spent through.
+///
+/// Signing callbacks can use this to find out which keys have to sign `input`. It is the leaf the
+/// sighash passed to the callback commits to: the first entry of `tap_scripts`.
+pub fn spend_script(input: &psbt::Input) -> Result<&ScriptBuf, Error> {
+    input
+        .tap_scripts
+        .first_key_value()
+        .map(|(_, (script, _))| script)
+        .ok_or_else(|| Error::ad_hoc("missing spend script in tap_scripts of psbt::Input"))
 }
 
 /// Extracts all [`XOnlyPublicKey`]s from checksig patterns in the script.

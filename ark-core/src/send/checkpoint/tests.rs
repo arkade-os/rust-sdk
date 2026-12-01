@@ -45,7 +45,6 @@ fn checkpoint(n: u8) -> Psbt {
         value: Amount::from_sat(1000),
         script_pubkey: ScriptBuf::from_bytes(vec![n]),
     });
-    psbt.inputs[0].witness_script = Some(ScriptBuf::from_bytes(vec![n, n]));
     psbt
 }
 
@@ -80,8 +79,9 @@ fn binds_by_txid_in_server_order_keeping_only_server_signatures() {
     let expected = vec![checkpoint(1), checkpoint(2)];
     let mut tampered = server_signed(checkpoint(2));
     tampered.inputs[0].witness_utxo = None;
-    tampered.inputs[0].witness_script = Some(ScriptBuf::from_bytes(vec![0xff]));
-    tampered.inputs[0].tap_scripts.clear();
+    tampered.inputs[0].tap_scripts = built_checkpoint(&vtxo_input(3), 2).inputs[0]
+        .tap_scripts
+        .clone();
 
     let bound =
         bind_checkpoint_transactions(&expected, vec![tampered, server_signed(checkpoint(1))])
@@ -195,12 +195,24 @@ fn fails_pending(inputs: &[VtxoInput], returned: Vec<Psbt>, message: &str) {
 }
 
 #[test]
+fn built_checkpoint_carries_spend_script_in_tap_scripts_only() {
+    let psbt = built_checkpoint(&vtxo_input(1), 2);
+    let input = &psbt.inputs[0];
+
+    assert_eq!(
+        crate::script::spend_script(input).unwrap(),
+        &crate::script::multisig_script(pk(1), pk(2))
+    );
+    assert_eq!(input.witness_script, None);
+}
+
+#[test]
 fn pending_checkpoints_are_rebuilt_from_own_vtxos() {
     let inputs = [vtxo_input(1), vtxo_input(2), vtxo_input(3)];
     // Built before a signer rotation, so it commits to the deprecated key.
     let old = built_checkpoint(&inputs[2], 3);
     let mut tampered = server_signed(old.clone());
-    tampered.inputs[0].witness_script = Some(ScriptBuf::from_bytes(vec![0xff]));
+    tampered.inputs[0].tap_scripts.clear();
 
     let bound = bind_pending_checkpoint_transactions(
         &inputs,

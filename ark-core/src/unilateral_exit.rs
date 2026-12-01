@@ -256,12 +256,12 @@ where
 
     // Sign each input.
     for (i, input) in psbt.inputs.iter_mut().enumerate() {
+        // The leaf stays in `tap_scripts`, so that `sign_fn` can find it.
         let (exit_control_block, (exit_script, leaf_version)) = input
             .tap_scripts
-            .pop_first()
+            .first_key_value()
+            .map(|(control_block, leaf)| (control_block.clone(), leaf.clone()))
             .ok_or_else(|| Error::ad_hoc(format!("no exit script found for input {i}")))?;
-
-        input.witness_script = Some(exit_script.clone());
 
         let leaf_hash = TapLeafHash::from_script(&exit_script, leaf_version);
 
@@ -421,7 +421,6 @@ where
         let (script, control_block) = input.selection.spend_info();
 
         psbt_input.witness_utxo = Some(input.witness_utxo.clone());
-        psbt_input.witness_script = Some(script.clone());
         psbt_input.tap_scripts.insert(
             control_block.clone(),
             (script.clone(), control_block.leaf_version),
@@ -598,6 +597,50 @@ mod tests {
             .expect("valid unilateral exit branch")
             .pop()
             .expect("one topological branch")
+    }
+
+    #[test]
+    fn exit_signer_finds_leaf_in_tap_scripts() {
+        let secp = Secp256k1::new();
+        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+        let (pk, _) = kp.x_only_public_key();
+        let sequence = Sequence::from_height(144);
+        let script = crate::script::csv_sig_script(sequence, pk);
+        let spend_info = taproot::TaprootBuilder::new()
+            .add_leaf(0, script.clone())
+            .unwrap()
+            .finalize(&secp, pk)
+            .unwrap();
+        let control_block = spend_info
+            .control_block(&(script.clone(), taproot::LeafVersion::TapScript))
+            .unwrap();
+        let script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+        let address = Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap();
+        let input = VtxoInput::new(
+            OutPoint::new(txid(1), 0),
+            sequence,
+            TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey,
+            },
+            (script.clone(), control_block),
+        );
+
+        let tx = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(9_000),
+            address,
+            &[],
+            &[input],
+            |input, msg| {
+                assert_eq!(input.witness_script, None);
+                assert_eq!(crate::script::spend_script(input)?, &script);
+                Ok(vec![(secp.sign_schnorr_no_aux_rand(&msg, &kp), pk)])
+            },
+        )
+        .unwrap();
+
+        assert_eq!(tx.input[0].witness.len(), 3);
     }
 
     #[test]

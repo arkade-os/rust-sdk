@@ -9,6 +9,7 @@ use crate::Client;
 use crate::GetVtxosRequestFilter;
 use ark_core::build_unilateral_exit_tree_txids;
 use ark_core::script::extract_checksig_pubkeys;
+use ark_core::script::spend_script;
 use ark_core::server::VirtualTxOutPoint;
 use ark_core::unilateral_exit;
 use ark_core::unilateral_exit::create_unilateral_exit_transaction;
@@ -281,26 +282,20 @@ where
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 
-        let sign = move |input: &mut psbt::Input, msg: bitcoin::secp256k1::Message| match &input
-            .witness_script
-        {
-            None => Err(ark_core::Error::ad_hoc(
-                "Missing witness script for psbt::Input when signing unilateral exit transaction",
-            )),
-            Some(script) => {
-                let mut res = vec![];
-                let pks = extract_checksig_pubkeys(script);
+        let sign = move |input: &mut psbt::Input, msg: bitcoin::secp256k1::Message| {
+            let script = spend_script(input)?;
+            let mut res = vec![];
+            let pks = extract_checksig_pubkeys(script);
 
-                for pk in pks {
-                    if let Ok(keypair) = self.keypair_by_pk(&pk) {
-                        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&msg, &keypair);
-                        let pk = keypair.x_only_public_key().0;
-                        res.push((sig, pk))
-                    }
+            for pk in pks {
+                if let Ok(keypair) = self.keypair_by_pk(&pk) {
+                    let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&msg, &keypair);
+                    let pk = keypair.x_only_public_key().0;
+                    res.push((sig, pk))
                 }
-
-                Ok(res)
             }
+
+            Ok(res)
         };
 
         let tx = create_unilateral_exit_transaction(
