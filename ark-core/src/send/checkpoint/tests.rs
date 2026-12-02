@@ -79,6 +79,7 @@ fn binds_by_txid_in_server_order_keeping_only_server_signatures() {
     let expected = vec![checkpoint(1), checkpoint(2)];
     let mut tampered = server_signed(checkpoint(2));
     tampered.inputs[0].witness_utxo = None;
+    // The server's spend leaves are ignored: the bound PSBT keeps the ones we built.
     tampered.inputs[0].tap_scripts = built_checkpoint(&vtxo_input(3), 2).inputs[0]
         .tap_scripts
         .clone();

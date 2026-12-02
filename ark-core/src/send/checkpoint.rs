@@ -13,8 +13,8 @@ use std::collections::HashMap;
 /// position, and the result keeps the server's order.
 ///
 /// Each returned entry is the expected PSBT carrying the server's signatures: prevouts and spend
-/// leaves are taken exclusively from `expected`, never from the server's response, so the client only
-/// ever signs what it built.
+/// leaves are taken exclusively from `expected`, never from the server's response, so the client
+/// only ever signs what it built.
 pub fn bind_checkpoint_transactions(
     expected: &[Psbt],
     returned: Vec<Psbt>,
