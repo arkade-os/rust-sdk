@@ -394,29 +394,15 @@ pub async fn run_dlc_scenario(regtest: &Regtest, run_refund_scenario: bool) -> R
         .await
         .context("failed to submit offchain TX request to fund DLC")?;
 
-    // Build a map from checkpoint txid → (witness_script, keypair, xonly_pk).
+    // Build a map from checkpoint txid → (keypair, xonly_pk).
     // The server may return signed checkpoints in a different order, so we
     // match by txid rather than assuming index order.
     let alice_checkpoint_txid = dlc_checkpoint_txs[0].unsigned_tx.compute_txid();
     let bob_checkpoint_txid = dlc_checkpoint_txs[1].unsigned_tx.compute_txid();
 
     let checkpoint_info: HashMap<_, _> = [
-        (
-            alice_checkpoint_txid,
-            (
-                dlc_checkpoint_txs[0].inputs[0].witness_script.clone(),
-                &alice_kp,
-                alice_xonly_pk,
-            ),
-        ),
-        (
-            bob_checkpoint_txid,
-            (
-                dlc_checkpoint_txs[1].inputs[0].witness_script.clone(),
-                &bob_kp,
-                bob_xonly_pk,
-            ),
-        ),
+        (alice_checkpoint_txid, (&alice_kp, alice_xonly_pk)),
+        (bob_checkpoint_txid, (&bob_kp, bob_xonly_pk)),
     ]
     .into_iter()
     .collect();
@@ -424,11 +410,9 @@ pub async fn run_dlc_scenario(regtest: &Regtest, run_refund_scenario: bool) -> R
     let mut signed_checkpoints = Vec::new();
     for mut checkpoint_psbt in res.signed_checkpoint_txs {
         let txid = checkpoint_psbt.unsigned_tx.compute_txid();
-        let (witness_script, kp, xonly_pk) = checkpoint_info
+        let (kp, xonly_pk) = checkpoint_info
             .get(&txid)
             .context("unknown checkpoint txid from server")?;
-
-        checkpoint_psbt.inputs[0].witness_script = witness_script.clone();
 
         sign_checkpoint_transaction(
             |_,

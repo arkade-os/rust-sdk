@@ -1,6 +1,8 @@
+use crate::Error;
 use bitcoin::hashes::sha256;
 use bitcoin::hashes::Hash;
 use bitcoin::opcodes::all::*;
+use bitcoin::psbt;
 use bitcoin::script::Instruction;
 use bitcoin::taproot::TaprootSpendInfo;
 use bitcoin::ScriptBuf;
@@ -69,6 +71,24 @@ pub fn tr_script_pubkey(spend_info: &TaprootSpendInfo) -> ScriptBuf {
         .push_opcode(OP_PUSHNUM_1)
         .push_slice(output_key.serialize())
         .into_script()
+}
+
+/// The leaf script a Taproot script-path PSBT input is spent through.
+///
+/// Signing callbacks can use this to find out which keys have to sign `input`. The input must
+/// carry exactly one leaf in `tap_scripts`, the one the sighash commits to. With more than one, it
+/// would be ambiguous which leaf is being signed, so this returns an error.
+pub fn spend_script(input: &psbt::Input) -> Result<&ScriptBuf, Error> {
+    match input.tap_scripts.len() {
+        1 => Ok(input
+            .tap_scripts
+            .first_key_value()
+            .map(|(_, (script, _))| script)
+            .expect("one entry")),
+        n => Err(Error::ad_hoc(format!(
+            "expected exactly one leaf in tap_scripts of psbt::Input, found {n}"
+        ))),
+    }
 }
 
 /// Extracts all [`XOnlyPublicKey`]s from checksig patterns in the script.

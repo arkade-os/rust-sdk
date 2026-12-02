@@ -13,6 +13,7 @@ use ark_core::coin_select::VirtualTxOutPoint;
 use ark_core::contract::SpendPathKind;
 use ark_core::intent;
 use ark_core::script::extract_checksig_pubkeys;
+use ark_core::script::spend_script;
 use ark_core::send::bind_pending_checkpoint_transactions;
 use ark_core::send::build_asset_send_transactions;
 use ark_core::send::sign_ark_transaction;
@@ -286,10 +287,7 @@ where
     ) -> Result<Vec<(schnorr::Signature, XOnlyPublicKey)>, ark_core::Error>
            + '_ {
         |input, msg| {
-            let script = input
-                .witness_script
-                .as_ref()
-                .ok_or_else(|| ark_core::Error::ad_hoc("Missing witness script for psbt::Input"))?;
+            let script = spend_script(input)?;
             let pks = extract_checksig_pubkeys(script);
             let secp = Secp256k1::new();
             let mut sigs = vec![];
@@ -642,8 +640,7 @@ where
         let ark_txid = pending_tx.ark_txid;
         let mut signed_checkpoint_txs = pending_tx.signed_checkpoint_txs;
 
-        // The checkpoints are bound to the ones we built, so they carry our own witness scripts
-        // and spend leaves.
+        // The checkpoints are bound to the ones we built, so they carry our own spend leaves.
         for checkpoint_psbt in signed_checkpoint_txs.iter_mut() {
             sign_checkpoint_transaction(self.make_sign_fn(), checkpoint_psbt)?;
         }
@@ -780,22 +777,16 @@ where
                 Vec<(schnorr::Signature, XOnlyPublicKey)>,
                 ark_core::Error,
             > {
-                match &input.witness_script {
-                    None => Err(ark_core::Error::ad_hoc(
-                        "Missing witness script in psbt::Input when signing get-pending-tx intent",
-                    )),
-                    Some(script) => {
-                        let pks = extract_checksig_pubkeys(script);
-                        let mut res = vec![];
-                        for pk in &pks {
-                            if let Ok(keypair) = self.keypair_by_pk(pk) {
-                                let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
-                                res.push((sig, keypair.x_only_public_key().0));
-                            }
-                        }
-                        Ok(res)
+                let script = spend_script(input)?;
+                let pks = extract_checksig_pubkeys(script);
+                let mut res = vec![];
+                for pk in &pks {
+                    if let Ok(keypair) = self.keypair_by_pk(pk) {
+                        let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
+                        res.push((sig, keypair.x_only_public_key().0));
                     }
                 }
+                Ok(res)
             };
 
             let sign_for_onchain_fn =

@@ -425,12 +425,10 @@ pub(crate) fn build_proof_psbt(
 
         psbt.inputs[0].witness_utxo = Some(to_spend_tx.output[0].clone());
         psbt.inputs[0].sighash_type = Some(PsbtSighashType::from_u32(1));
-        psbt.inputs[0].witness_script = Some(inputs[0].spend_info.0.clone());
 
         for (i, input) in inputs.iter().enumerate() {
             psbt.inputs[i + 1].witness_utxo = Some(input.witness_utxo.clone());
             psbt.inputs[i + 1].sighash_type = Some(PsbtSighashType::from_u32(1));
-            psbt.inputs[i + 1].witness_script = Some(input.spend_info.0.clone());
         }
 
         // BIP-322: PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE lets a co-signer recompute the `to_spend`

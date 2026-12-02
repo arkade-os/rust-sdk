@@ -25,6 +25,7 @@ use ark_core::batch::NonceKps;
 use ark_core::contract::SpendPathKind;
 use ark_core::intent;
 use ark_core::script::extract_checksig_pubkeys;
+use ark_core::script::spend_script;
 use ark_core::server;
 use ark_core::server::BatchTreeEventType;
 use ark_core::server::PartialSigTree;
@@ -778,23 +779,17 @@ where
             |input: &mut psbt::Input,
              msg: secp256k1::Message|
              -> Result<Vec<(schnorr::Signature, XOnlyPublicKey)>, ark_core::Error> {
-                match &input.witness_script {
-                    None => Err(ark_core::Error::ad_hoc(
-                        "Missing witness script for psbt::Input",
-                    )),
-                    Some(script) => {
-                        let mut res = vec![];
-                        let pks = extract_checksig_pubkeys(script);
-                        for pk in pks {
-                            if let Ok(keypair) = self.keypair_by_pk(&pk) {
-                                let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&msg, &keypair);
-                                let pk = keypair.x_only_public_key().0;
-                                res.push((sig, pk));
-                            }
-                        }
-                        Ok(res)
+                let script = spend_script(input)?;
+                let mut res = vec![];
+                let pks = extract_checksig_pubkeys(script);
+                for pk in pks {
+                    if let Ok(keypair) = self.keypair_by_pk(&pk) {
+                        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&msg, &keypair);
+                        let pk = keypair.x_only_public_key().0;
+                        res.push((sig, pk));
                     }
                 }
+                Ok(res)
             };
 
         batch::sign_delegate_psbts(sign_fn, intent_psbt, forfeit_psbts)?;
@@ -1672,22 +1667,16 @@ where
             |input: &mut psbt::Input,
              msg: secp256k1::Message|
              -> Result<Vec<(schnorr::Signature, XOnlyPublicKey)>, ark_core::Error> {
-                match &input.witness_script {
-                    None => Err(ark_core::Error::ad_hoc(
-                        "Missing witness script in psbt::Input when signing intent",
-                    )),
-                    Some(script) => {
-                        let pks = extract_checksig_pubkeys(script);
-                        let mut res = vec![];
-                        for pk in pks {
-                            if let Ok(keypair) = self.keypair_by_pk(&pk) {
-                                let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
-                                res.push((sig, keypair.public_key().into()))
-                            }
-                        }
-                        Ok(res)
+                let script = spend_script(input)?;
+                let pks = extract_checksig_pubkeys(script);
+                let mut res = vec![];
+                for pk in pks {
+                    if let Ok(keypair) = self.keypair_by_pk(&pk) {
+                        let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
+                        res.push((sig, keypair.public_key().into()))
                     }
                 }
+                Ok(res)
             };
 
         let sign_for_onchain_fn =
@@ -2294,25 +2283,18 @@ where
                                 tracing::debug!(batch_id = e.id, "Batch finalization started");
 
                                 create_and_sign_forfeit_txs(
-                                    |input: &mut psbt::Input, msg: secp256k1::Message| match &input
-                                    .witness_script
-                                {
-                                    None => Err(ark_core::Error::ad_hoc(
-                                        "Missing witness script in psbt::Input when signing forfeit",
-                                    )),
-                                    Some(script) => {
+                                    |input: &mut psbt::Input, msg: secp256k1::Message| {
+                                        let script = spend_script(input)?;
                                         let pks = extract_checksig_pubkeys(script);
                                         let mut res = vec![];
                                         for pk in pks {
-                                            if let Ok(keypair) =
-                                            self.keypair_by_pk(&pk) {
+                                            if let Ok(keypair) = self.keypair_by_pk(&pk) {
                                                 let sig =
                                                     secp.sign_schnorr_no_aux_rand(&msg, &keypair);
                                                 res.push((sig, keypair.public_key().into()))
                                             }
                                         }
                                         Ok(res)
-                                    }
                                     },
                                     vtxo_inputs.as_slice(),
                                     &connectors_graph.leaves(),

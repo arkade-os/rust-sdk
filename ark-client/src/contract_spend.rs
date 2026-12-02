@@ -29,6 +29,7 @@ use ark_core::introspector::packet::IntrospectorEntry;
 use ark_core::introspector::packet::Packet;
 use ark_core::introspector::prev_tx::set_prev_ark_tx;
 use ark_core::script::extract_checksig_pubkeys;
+use ark_core::script::spend_script;
 use ark_core::send::build_offchain_transactions;
 use ark_core::send::sign_ark_transaction;
 use ark_core::send::sign_checkpoint_transaction;
@@ -736,10 +737,7 @@ where
         cosigner: Option<&dyn ExternalSigner>,
         secp: &Secp256k1<secp256k1::All>,
     ) -> Result<Vec<(schnorr::Signature, XOnlyPublicKey)>, ark_core::Error> {
-        let script = input
-            .witness_script
-            .clone()
-            .ok_or_else(|| ark_core::Error::ad_hoc("missing witness script for psbt::Input"))?;
+        let script = spend_script(input)?.clone();
 
         if let Some(extra_witness) = extra_witnesses.get(&script) {
             input.unknown.insert(

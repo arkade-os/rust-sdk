@@ -469,7 +469,6 @@ where
                 forfeit_control_block.clone(),
                 (forfeit_script.clone(), leaf_version),
             );
-        forfeit_psbt.inputs[FORFEIT_TX_VTXO_INDEX].witness_script = Some(forfeit_script.clone());
 
         // A condition leaf (e.g. a VHTLC claim) needs its witness, such as the preimage, on the
         // forfeit too: arkd copies it into the forfeit it finalizes.
@@ -844,8 +843,6 @@ pub fn prepare_delegate_psbts_at(
                 forfeit_control_block.clone(),
                 (forfeit_script.clone(), leaf_version),
             );
-
-        forfeit_psbt.inputs[FORFEIT_TX_VTXO_INDEX].witness_script = Some(forfeit_script.clone());
 
         forfeit_psbts.push(forfeit_psbt);
     }
