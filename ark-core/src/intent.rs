@@ -500,6 +500,25 @@ pub fn verify_proof_commitment(proof: &Psbt, encoded_message: &str) -> Result<()
     Ok(())
 }
 
+/// The encoded message a proof carries in its BIP-322 `PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE`
+/// field.
+///
+/// A co-signer can pass it to [`verify_proof_commitment`] instead of trusting a message received
+/// out of band, so the message checked is the one the proof travels with.
+pub fn signed_message(proof: &Psbt) -> Result<String, Error> {
+    let key = psbt::raw::Key {
+        type_value: PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE,
+        key: Vec::new(),
+    };
+    let bytes = proof
+        .unknown
+        .get(&key)
+        .ok_or_else(|| Error::ad_hoc("intent proof is missing the signed message field"))?;
+    String::from_utf8(bytes.clone())
+        .map_err(Error::ad_hoc)
+        .context("intent proof's signed message is not UTF-8")
+}
+
 fn message_hash(message: &[u8]) -> sha256::Hash {
     const TAG: &[u8] = b"ark-intent-proof-message";
 
@@ -863,6 +882,11 @@ mod tests {
         let encoded = intent.serialize_message().unwrap();
 
         verify_proof_commitment(&intent.proof, &encoded).unwrap();
+        assert_eq!(signed_message(&intent.proof).unwrap(), encoded);
+
+        let mut no_message = intent.proof.clone();
+        no_message.unknown.clear();
+        assert!(signed_message(&no_message).is_err());
 
         let other = IntentMessage::Delete {
             expire_at: 1762862055,
