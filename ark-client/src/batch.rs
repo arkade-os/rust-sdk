@@ -22,6 +22,9 @@ use ark_core::batch::sign_batch_tree_tx;
 use ark_core::batch::sign_commitment_psbt;
 use ark_core::batch::Delegate;
 use ark_core::batch::NonceKps;
+use ark_core::batch_validation::validate_batch_outputs;
+use ark_core::batch_validation::validate_connectors_tx_graph;
+use ark_core::batch_validation::validate_vtxo_tx_graph;
 use ark_core::contract::SpendPathKind;
 use ark_core::intent;
 use ark_core::script::extract_checksig_pubkeys;
@@ -1023,6 +1026,14 @@ where
                                 "failed to build VTXO batch-tree graph before generating nonces",
                             )?);
 
+                        validate_batch(
+                            vtxo_batch_tree_graph.as_ref().expect("just built"),
+                            &e.unsigned_commitment_tx,
+                            batch_expiry,
+                            ark_forfeit_pk,
+                            &delegate.intent,
+                        )?;
+
                         tracing::info!(batch_id = e.id, "Batch signing started");
 
                         for own_cosigner_pk in own_cosigner_pks.iter() {
@@ -1192,6 +1203,11 @@ where
                             "Batch finalization started (delegate)"
                         );
 
+                        check_validated_commitment_tx(
+                            unsigned_commitment_tx.as_ref(),
+                            &e.commitment_tx,
+                        )?;
+
                         let chunks = connectors_graph_chunks.take().ok_or(Error::ark_server(
                             "received batch finalization event without connectors",
                         ))?;
@@ -1204,6 +1220,10 @@ where
                                 .context(
                                 "failed to build connectors graph before completing forfeit TXs",
                             )?;
+
+                            validate_connectors_tx_graph(&connectors_graph, &e.commitment_tx)
+                                .map_err(Error::from)
+                                .context("invalid connector tree")?;
 
                             tracing::debug!(
                                 batch_id = e.id,
@@ -2091,6 +2111,14 @@ where
                                 "failed to build VTXO batch-tree graph before generating nonces",
                             )?);
 
+                        validate_batch(
+                            vtxo_batch_tree_graph.as_ref().expect("just built"),
+                            &e.unsigned_commitment_tx,
+                            batch_expiry,
+                            ark_forfeit_pk,
+                            &intent,
+                        )?;
+
                         tracing::info!(batch_id = e.id, "Batch signing started");
 
                         for own_cosigner_pk in own_cosigner_pks.iter() {
@@ -2263,6 +2291,11 @@ where
                             "Batch finalization started"
                         );
 
+                        check_validated_commitment_tx(
+                            unsigned_commitment_tx.as_ref(),
+                            &e.commitment_tx,
+                        )?;
+
                         let signed_forfeit_psbts = if !vtxo_inputs.is_empty() {
                             let chunks =
                                 connectors_graph_chunks.take().ok_or(Error::ark_server(
@@ -2279,6 +2312,10 @@ where
                                     .context(
                                     "failed to build connectors graph before signing forfeit TXs",
                                 )?;
+
+                                validate_connectors_tx_graph(&connectors_graph, &e.commitment_tx)
+                                    .map_err(Error::from)
+                                    .context("invalid connector tree")?;
 
                                 tracing::debug!(batch_id = e.id, "Batch finalization started");
 
@@ -2499,4 +2536,48 @@ pub(crate) struct PreparedIntent {
     pub onchain_inputs: Vec<batch::OnChainInput>,
     /// The original VTXO inputs (needed for forfeit signing).
     pub vtxo_inputs: Vec<intent::Input>,
+}
+
+/// Check the VTXO tree the server asks us to sign before we commit to anything: it must be rooted
+/// in the commitment transaction and pay every offchain output of our intent, and the commitment
+/// transaction must pay every onchain output of our intent.
+fn validate_batch(
+    vtxo_tree: &TxGraph,
+    unsigned_commitment_tx: &Psbt,
+    batch_expiry: Option<bitcoin::Sequence>,
+    server_pk: XOnlyPublicKey,
+    intent: &intent::Intent,
+) -> Result<(), Error> {
+    let batch_expiry = batch_expiry.ok_or_else(|| Error::ad_hoc("missing batch expiry"))?;
+
+    validate_vtxo_tx_graph(vtxo_tree, unsigned_commitment_tx, batch_expiry, server_pk)
+        .map_err(Error::from)
+        .context("invalid VTXO tree")?;
+
+    validate_batch_outputs(unsigned_commitment_tx, &vtxo_tree.leaves(), intent)
+        .map_err(Error::from)
+        .context("batch does not pay the outputs of our intent")?;
+
+    Ok(())
+}
+
+/// The commitment transaction we are asked to sign forfeits or boarding inputs for must be the one
+/// whose VTXO tree we validated.
+fn check_validated_commitment_tx(
+    validated: Option<&Psbt>,
+    commitment_tx: &Psbt,
+) -> Result<(), Error> {
+    let validated = validated
+        .ok_or_else(|| Error::ark_server("batch finalization before the VTXO tree was validated"))?
+        .unsigned_tx
+        .compute_txid();
+    let txid = commitment_tx.unsigned_tx.compute_txid();
+
+    if validated != txid {
+        return Err(Error::ark_server(format!(
+            "commitment transaction {txid} is not the validated commitment transaction {validated}"
+        )));
+    }
+
+    Ok(())
 }

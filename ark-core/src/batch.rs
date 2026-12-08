@@ -651,7 +651,7 @@ fn derive_vtxo_connector_map(
     Ok(map)
 }
 
-fn extract_cosigner_pks_from_vtxo_psbt(psbt: &Psbt) -> Result<Vec<PublicKey>, Error> {
+pub(crate) fn extract_cosigner_pks_from_vtxo_psbt(psbt: &Psbt) -> Result<Vec<PublicKey>, Error> {
     let vtxo_input = &psbt.inputs[VTXO_INPUT_INDEX];
 
     let mut cosigner_pks = Vec::new();
