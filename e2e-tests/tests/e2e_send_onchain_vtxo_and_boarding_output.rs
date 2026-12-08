@@ -173,6 +173,15 @@ pub async fn send_onchain_vtxo_and_boarding_output() {
     assert_eq!(tx.input.len(), 3);
     assert_eq!(prevouts.len(), 3);
 
+    // The test blockchain quotes 1 sat/vB.
+    let fee = prevouts.iter().map(|o| o.value).sum::<Amount>()
+        - tx.output.iter().map(|o| o.value).sum::<Amount>();
+    assert!(
+        fee.to_sat() >= tx.vsize() as u64,
+        "fee {fee} too low for {} vB",
+        tx.vsize()
+    );
+
     for (i, prevout) in prevouts.iter().enumerate() {
         let script_pubkey = prevout.script_pubkey.clone();
         let amount = prevout.value;

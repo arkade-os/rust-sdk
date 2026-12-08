@@ -26,6 +26,12 @@ use bitcoin::TxOut;
 use bitcoin::Txid;
 use std::collections::HashSet;
 
+/// Bitcoin Core's default `minrelaytxfee`, in sat/vB.
+const MIN_RELAY_FEE_RATE_SAT_PER_VB: f64 = 1.0;
+
+/// How many times [`Client::send_on_chain`] rebuilds its transaction to settle on a fee.
+const MAX_FEE_ROUNDS: usize = 5;
+
 // TODO: We should not _need_ to connect to the Ark server to perform unilateral exit. Currently we
 // do talk to the Ark server for simplicity.
 impl<B, W> Client<B, W>
@@ -275,10 +281,11 @@ where
             )));
         }
 
-        // TODO: Do not use an arbitrary fee.
-        let fee = Amount::from_sat(1_000);
-
-        let (onchain_inputs, vtxo_inputs) = coin_select_for_onchain(self, to_amount + fee).await?;
+        let fee_rate = timeout_op(self.inner.timeout, self.blockchain().get_fee_rate())
+            .await
+            .context("failed to get fee rate")??;
+        // Never go below the default minimum relay fee rate.
+        let fee_rate = fee_rate.max(MIN_RELAY_FEE_RATE_SAT_PER_VB);
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 
@@ -298,15 +305,40 @@ where
             Ok(res)
         };
 
-        let tx = create_unilateral_exit_transaction(
-            to_address,
-            to_amount,
-            change_address,
-            &onchain_inputs,
-            &vtxo_inputs,
-            sign,
-        )
-        .map_err(Error::from)?;
+        // The fee depends on the selected inputs and coin selection depends on the fee. Start
+        // without a fee, measure the signed transaction and retry with the fee it needs. Schnorr
+        // signatures have a fixed size, so this settles within a few rounds.
+        let mut fee = Amount::ZERO;
+        let mut built = None;
+        for _ in 0..MAX_FEE_ROUNDS {
+            let (onchain_inputs, vtxo_inputs) =
+                coin_select_for_onchain(self, to_amount + fee).await?;
+
+            let tx = create_unilateral_exit_transaction(
+                to_address.clone(),
+                to_amount,
+                change_address.clone(),
+                fee,
+                &onchain_inputs,
+                &vtxo_inputs,
+                sign,
+            )
+            .map_err(Error::from)?;
+
+            let needed_fee = Amount::from_sat((tx.vsize() as f64 * fee_rate).ceil() as u64);
+            if fee >= needed_fee {
+                built = Some((tx, onchain_inputs, vtxo_inputs));
+                break;
+            }
+
+            fee = needed_fee;
+        }
+
+        let (tx, onchain_inputs, vtxo_inputs) = built.ok_or_else(|| {
+            Error::ad_hoc(format!(
+                "failed to settle on a fee for the on-chain send after {MAX_FEE_ROUNDS} rounds"
+            ))
+        })?;
 
         let prevouts = onchain_inputs
             .iter()
