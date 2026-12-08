@@ -1203,9 +1203,10 @@ where
                             "Batch finalization started (delegate)"
                         );
 
-                        check_validated_commitment_tx(
+                        check_finalized_commitment_tx(
                             unsigned_commitment_tx.as_ref(),
                             &e.commitment_tx,
+                            &delegate.intent,
                         )?;
 
                         let chunks = connectors_graph_chunks.take().ok_or(Error::ark_server(
@@ -2291,9 +2292,10 @@ where
                             "Batch finalization started"
                         );
 
-                        check_validated_commitment_tx(
+                        check_finalized_commitment_tx(
                             unsigned_commitment_tx.as_ref(),
                             &e.commitment_tx,
+                            &intent,
                         )?;
 
                         let signed_forfeit_psbts = if !vtxo_inputs.is_empty() {
@@ -2561,16 +2563,26 @@ fn validate_batch(
     Ok(())
 }
 
-/// The commitment transaction we are asked to sign forfeits or boarding inputs for must be the one
-/// whose VTXO tree we validated.
-fn check_validated_commitment_tx(
+/// Check the commitment transaction we are asked to sign forfeits or boarding inputs for.
+///
+/// If we signed the VTXO tree, it must be the commitment transaction whose tree we validated. If we
+/// did not (an intent without offchain outputs skips tree signing), it must pay every onchain
+/// output of our intent; an offchain output cannot be vouched for without a validated tree, so it
+/// is refused.
+fn check_finalized_commitment_tx(
     validated: Option<&Psbt>,
     commitment_tx: &Psbt,
+    intent: &intent::Intent,
 ) -> Result<(), Error> {
-    let validated = validated
-        .ok_or_else(|| Error::ark_server("batch finalization before the VTXO tree was validated"))?
-        .unsigned_tx
-        .compute_txid();
+    let validated = match validated {
+        Some(validated) => validated.unsigned_tx.compute_txid(),
+        None => {
+            return validate_batch_outputs(commitment_tx, &[], intent)
+                .map_err(Error::from)
+                .context("batch does not pay the outputs of our intent");
+        }
+    };
+
     let txid = commitment_tx.unsigned_tx.compute_txid();
 
     if validated != txid {
