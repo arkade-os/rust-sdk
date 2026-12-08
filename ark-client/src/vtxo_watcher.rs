@@ -585,6 +585,13 @@ struct DelegatorState {
     fee_address_script: ScriptBuf,
 }
 
+/// Parse the delegator's fee, in satoshis. A negative fee is refused.
+fn parse_delegator_fee(fee: &str) -> Result<Amount, Error> {
+    fee.parse::<u64>()
+        .map(Amount::from_sat)
+        .context("failed to parse delegator fee")
+}
+
 /// Fetch and parse delegator info into a usable form.
 async fn fetch_delegator_state(delegator: &DelegatorClient) -> Result<DelegatorState, Error> {
     let info = delegator
@@ -597,11 +604,7 @@ async fn fetch_delegator_state(delegator: &DelegatorClient) -> Result<DelegatorS
         .parse::<PublicKey>()
         .context("failed to parse delegator PK")?;
 
-    let fee = info
-        .fee
-        .parse::<u64>()
-        .map(Amount::from_sat)
-        .context("failed to parse delegator fee")?;
+    let fee = parse_delegator_fee(&info.fee)?;
 
     let fee_address_script = info
         .delegator_address
@@ -1057,6 +1060,16 @@ mod tests {
     use bitcoin::Txid;
     use bitcoin::XOnlyPublicKey;
     use std::str::FromStr;
+
+    #[test]
+    fn delegator_fee_must_be_a_non_negative_sat_amount() {
+        assert_eq!(
+            parse_delegator_fee("1000").unwrap(),
+            Amount::from_sat(1_000)
+        );
+        assert!(parse_delegator_fee("-1").is_err());
+        assert!(parse_delegator_fee("0.5").is_err());
+    }
 
     fn test_keys() -> (XOnlyPublicKey, XOnlyPublicKey, XOnlyPublicKey) {
         let server = XOnlyPublicKey::from_str(
