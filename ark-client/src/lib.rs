@@ -70,6 +70,7 @@ mod batch;
 mod coin_select;
 mod contract_spend;
 mod fee_estimation;
+mod fee_rate;
 mod migration;
 mod send_vtxo;
 mod unilateral_exit;
@@ -92,6 +93,9 @@ pub use contract::SqliteContractStore;
 pub use contract_spend::ContractSpendOptions;
 pub use contract_spend::ExternalSigner;
 pub use error::Error;
+pub use fee_rate::clamp_provider_fee_rate;
+pub use fee_rate::MAX_PROVIDER_FEE_RATE;
+pub use fee_rate::MIN_PROVIDER_FEE_RATE;
 pub use key_provider::Bip32KeyProvider;
 pub use key_provider::DiscoverableKeyProvider;
 pub use key_provider::KeyProvider;
@@ -587,6 +591,9 @@ pub trait Blockchain {
 
     fn broadcast(&self, tx: &Transaction) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// The fee rate to use for on-chain transactions, in sat/vB.
+    ///
+    /// The client bounds this value with [`clamp_provider_fee_rate`] before using it.
     fn get_fee_rate(&self) -> impl Future<Output = Result<f64, Error>> + Send;
 
     fn broadcast_package(
@@ -2133,6 +2140,7 @@ where
         let fee_rate = timeout_op(self.inner.timeout, self.blockchain().get_fee_rate())
             .await
             .context("Failed to retrieve fee rate")??;
+        let fee_rate = clamp_provider_fee_rate(fee_rate)?;
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 
