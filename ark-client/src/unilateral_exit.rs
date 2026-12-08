@@ -230,13 +230,17 @@ where
     ///
     /// To be able to spend a VTXO, the VTXO itself must be published on-chain (via something like
     /// `unilateral_off_board`), and then we must wait for the exit delay to pass.
+    ///
+    /// The transaction pays `fee_rate`, in sat/vB. [`Blockchain::get_fee_rate`] gives the
+    /// backend's estimate.
     pub async fn send_on_chain(
         &self,
         to_address: Address,
         to_amount: Amount,
+        fee_rate: f64,
     ) -> Result<Txid, Error> {
         let (tx, _) = self
-            .create_send_on_chain_transaction_inner(to_address, to_amount)
+            .create_send_on_chain_transaction_inner(to_address, to_amount, fee_rate)
             .await?;
 
         let txid = tx.compute_txid();
@@ -260,8 +264,9 @@ where
         &self,
         to_address: Address,
         to_amount: Amount,
+        fee_rate: f64,
     ) -> Result<(Transaction, Vec<TxOut>), Error> {
-        self.create_send_on_chain_transaction_inner(to_address, to_amount)
+        self.create_send_on_chain_transaction_inner(to_address, to_amount, fee_rate)
             .await
     }
 
@@ -269,7 +274,12 @@ where
         &self,
         to_address: Address,
         to_amount: Amount,
+        fee_rate: f64,
     ) -> Result<(Transaction, Vec<TxOut>), Error> {
+        if !fee_rate.is_finite() || fee_rate < 0.0 {
+            return Err(Error::ad_hoc(format!("invalid fee rate {fee_rate} sat/vB")));
+        }
+
         let dust = self.server_info().await?.dust;
         if to_amount < dust {
             return Err(Error::ad_hoc(format!(
@@ -277,10 +287,6 @@ where
                 dust,
             )));
         }
-
-        let fee_rate = timeout_op(self.inner.timeout, self.blockchain().get_fee_rate())
-            .await
-            .context("failed to get fee rate")??;
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 

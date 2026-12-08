@@ -664,7 +664,7 @@ pub async fn e2e_contract_claimed_vtxo_unilateral_exit() {
         loop {
             match f
                 .bob
-                .create_send_on_chain_transaction(onchain_address(), VHTLC_AMOUNT - EXIT_FEE)
+                .create_send_on_chain_transaction(onchain_address(), VHTLC_AMOUNT - EXIT_FEE, 1.0)
                 .await
             {
                 Ok(result) => return result,

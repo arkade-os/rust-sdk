@@ -165,6 +165,7 @@ pub async fn send_onchain_vtxo_and_boarding_output() {
             .unwrap()
             .assume_checked(),
             Amount::from_btc(1.4).unwrap(),
+            FEE_RATE,
         )
         .await
         .unwrap();
@@ -173,11 +174,10 @@ pub async fn send_onchain_vtxo_and_boarding_output() {
     assert_eq!(tx.input.len(), 3);
     assert_eq!(prevouts.len(), 3);
 
-    // The test blockchain quotes 1 sat/vB.
     let fee = prevouts.iter().map(|o| o.value).sum::<Amount>()
         - tx.output.iter().map(|o| o.value).sum::<Amount>();
     assert!(
-        fee.to_sat() >= tx.vsize() as u64,
+        fee.to_sat() as f64 >= tx.vsize() as f64 * FEE_RATE,
         "fee {fee} too low for {} vB",
         tx.vsize()
     );
@@ -204,3 +204,6 @@ pub async fn send_onchain_vtxo_and_boarding_output() {
         .expect("valid input");
     }
 }
+
+/// Fee rate for the on-chain send, in sat/vB.
+const FEE_RATE: f64 = 2.0;
