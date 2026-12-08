@@ -166,6 +166,33 @@ pub struct OffchainTransactions {
     pub checkpoint_txs: Vec<Psbt>,
 }
 
+/// Refuse any receiver that carries assets but whose BTC amount is below `dust`.
+///
+/// A receiver below dust gets an unspendable sub-dust output, so any asset assigned to it would be
+/// burned. Plain BTC receivers below dust are allowed.
+///
+/// # Errors
+///
+/// Returns an error naming the first offending receiver.
+pub fn ensure_asset_receivers_above_dust(
+    receivers: &[SendReceiver],
+    dust: Amount,
+) -> Result<(), Error> {
+    if let Some((index, receiver)) = receivers
+        .iter()
+        .enumerate()
+        .find(|(_, receiver)| !receiver.assets.is_empty() && receiver.amount < dust)
+    {
+        return Err(Error::transaction(format!(
+            "receiver {index} ({}) carries assets but its amount {} is below dust ({dust}); \
+             the assets would be burned",
+            receiver.address, receiver.amount
+        )));
+    }
+
+    Ok(())
+}
+
 /// Build a transaction to send VTXOs to another [`ArkAddress`].
 pub(crate) fn btc_change_output_index(ark_tx: &Psbt, num_receiver_outputs: usize) -> Option<u16> {
     (ark_tx.unsigned_tx.output.len() > num_receiver_outputs + 1)
@@ -180,7 +207,8 @@ pub(crate) fn btc_change_output_index(ark_tx: &Psbt, num_receiver_outputs: usize
 /// # Arguments
 ///
 /// * `receivers` - Offchain recipients and the BTC amounts assigned to each transaction output. Any
-///   assets carried on [`SendReceiver`] values are ignored by this builder.
+///   assets carried on [`SendReceiver`] values are not added to a packet by this builder, but a
+///   receiver carrying assets must not be below dust.
 /// * `change_address` - The sender's offchain change address, used if the transaction has BTC
 ///   change
 /// * `vtxo_inputs` - The selected VTXO inputs to spend, together with any assets they already carry
@@ -198,13 +226,16 @@ pub(crate) fn btc_change_output_index(ark_tx: &Psbt, num_receiver_outputs: usize
 ///
 /// # Errors
 ///
-/// Returns an error if unsigned offchain transaction construction fails.
+/// Returns an error if unsigned offchain transaction construction fails, or if a receiver carrying
+/// assets has a BTC amount below dust (see [`ensure_asset_receivers_above_dust`]).
 pub fn build_offchain_transactions(
     receivers: &[SendReceiver],
     change_address: &ArkAddress,
     vtxo_inputs: &[VtxoInput],
     server_info: &server::Info,
 ) -> Result<OffchainTransactions, Error> {
+    ensure_asset_receivers_above_dust(receivers, server_info.dust)?;
+
     if vtxo_inputs.is_empty() {
         return Err(Error::transaction(
             "cannot build Ark transaction without inputs",
@@ -628,7 +659,9 @@ pub fn build_asset_send_transactions(
     let mut offchain =
         build_offchain_transactions(receivers, change_address, vtxo_inputs, server_info)?;
 
-    if let Some(packet) = create_send_packet(vtxo_inputs, receivers, &offchain.ark_tx)? {
+    if let Some(packet) =
+        create_send_packet(vtxo_inputs, receivers, &offchain.ark_tx, server_info.dust)?
+    {
         add_asset_packet_to_psbt(&mut offchain.ark_tx, &packet)?;
     }
 
@@ -665,9 +698,13 @@ pub fn build_asset_burn_transactions(
         server_info,
     )?;
 
-    if let Some(packet) =
-        create_burn_packet(vtxo_inputs, burn_asset_id, burn_amount, &offchain.ark_tx)?
-    {
+    if let Some(packet) = create_burn_packet(
+        vtxo_inputs,
+        burn_asset_id,
+        burn_amount,
+        &offchain.ark_tx,
+        server_info.dust,
+    )? {
         add_asset_packet_to_psbt(&mut offchain.ark_tx, &packet)?;
     }
 
@@ -682,6 +719,7 @@ fn create_send_packet(
     inputs: &[VtxoInput],
     receivers: &[SendReceiver],
     ark_tx: &Psbt,
+    dust: Amount,
 ) -> Result<Option<asset::packet::Packet>, Error> {
     struct AssetTransfer {
         inputs: Vec<asset::packet::AssetInput>,
@@ -755,6 +793,15 @@ fn create_send_packet(
             })?;
 
         match (change_output_index, leftover_amount) {
+            (Some(change_output_index), leftover_amount)
+                if leftover_amount > 0
+                    && ark_tx.unsigned_tx.output[change_output_index as usize].value < dust =>
+            {
+                return Err(Error::ad_hoc(
+                    "asset transfer has preserved asset changes but the BTC change output is \
+                     below dust",
+                ));
+            }
             (Some(change_output_index), leftover_amount) if leftover_amount > 0 => {
                 transfer.outputs.push(asset::packet::AssetOutput {
                     output_index: change_output_index,
@@ -793,6 +840,7 @@ fn create_burn_packet(
     burn_asset_id: AssetId,
     burn_amount: u64,
     ark_tx: &Psbt,
+    dust: Amount,
 ) -> Result<Option<asset::packet::Packet>, Error> {
     struct AssetTransfer {
         inputs: Vec<asset::packet::AssetInput>,
@@ -842,7 +890,11 @@ fn create_burn_packet(
         ))
     })?;
 
-    let preserved_output_index = btc_change_output_index(ark_tx, 1).unwrap_or(0);
+    // Preserve leftover assets on the BTC change output, unless it is missing or below dust (an
+    // unspendable sub-dust output would burn them). Output 0 goes to our own address at dust.
+    let preserved_output_index = btc_change_output_index(ark_tx, 1)
+        .filter(|index| ark_tx.unsigned_tx.output[*index as usize].value >= dust)
+        .unwrap_or(0);
     let mut groups = Vec::new();
 
     for (asset_id, transfer) in transfers.into_iter() {
@@ -928,6 +980,147 @@ mod tests {
             build_offchain_transactions(&[receiver], &own_address, &[input], &server_info).unwrap();
 
         assert_eq!(res.ark_tx.unsigned_tx.output.len(), 3);
+    }
+
+    #[test]
+    fn build_offchain_transactions_refuses_asset_receiver_below_dust() {
+        let server_info = test_server_info();
+        let asset_id = AssetId {
+            txid: Txid::from_byte_array([20; 32]),
+            group_index: 0,
+        };
+        let (input, own_address) = asset_send_input(
+            20,
+            1_000,
+            vec![Asset {
+                asset_id,
+                amount: 10,
+            }],
+        );
+        let receiver = SendReceiver {
+            address: own_address,
+            amount: Amount::from_sat(329),
+            assets: vec![Asset {
+                asset_id,
+                amount: 6,
+            }],
+        };
+
+        let err = build_offchain_transactions(
+            std::slice::from_ref(&receiver),
+            &own_address,
+            std::slice::from_ref(&input),
+            &server_info,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("below dust"), "{err}");
+
+        let err = build_asset_send_transactions(&[receiver], &own_address, &[input], &server_info)
+            .unwrap_err();
+        assert!(err.to_string().contains("below dust"), "{err}");
+    }
+
+    #[test]
+    fn build_asset_send_transactions_allows_plain_btc_receiver_below_dust() {
+        let server_info = test_server_info();
+        let (input, own_address) = asset_send_input(21, 1_000, vec![]);
+        let receiver = SendReceiver::bitcoin(own_address, Amount::from_sat(100));
+
+        let res = build_asset_send_transactions(&[receiver], &own_address, &[input], &server_info)
+            .unwrap();
+
+        // Sub-dust receiver, change, anchor; no asset packet.
+        let outputs = &res.ark_tx.unsigned_tx.output;
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].value, Amount::from_sat(100));
+        assert_eq!(
+            outputs[0].script_pubkey,
+            own_address.to_sub_dust_script_pubkey()
+        );
+        assert_eq!(outputs[1].value, Amount::from_sat(900));
+        assert_eq!(
+            outputs[1].script_pubkey,
+            own_address.to_p2tr_script_pubkey()
+        );
+    }
+
+    #[test]
+    fn build_asset_send_transactions_errors_when_leftover_assets_would_land_on_sub_dust_change() {
+        let server_info = test_server_info();
+        let asset_id = AssetId {
+            txid: Txid::from_byte_array([22; 32]),
+            group_index: 0,
+        };
+        let (input, own_address) = asset_send_input(
+            22,
+            430,
+            vec![Asset {
+                asset_id,
+                amount: 10,
+            }],
+        );
+        // 430 - 330 leaves a 100 sat (sub-dust) change output for the 4 leftover asset units.
+        let receiver = SendReceiver {
+            address: own_address,
+            amount: Amount::from_sat(330),
+            assets: vec![Asset {
+                asset_id,
+                amount: 6,
+            }],
+        };
+
+        let err = build_asset_send_transactions(&[receiver], &own_address, &[input], &server_info)
+            .unwrap_err();
+
+        assert!(err.to_string().contains("below dust"), "{err}");
+    }
+
+    #[test]
+    fn build_asset_burn_transactions_keeps_leftover_assets_off_sub_dust_change() {
+        let server_info = test_server_info();
+        let burn_asset_id = AssetId {
+            txid: Txid::from_byte_array([23; 32]),
+            group_index: 0,
+        };
+        let (input, own_address) = asset_send_input(
+            23,
+            430,
+            vec![Asset {
+                asset_id: burn_asset_id,
+                amount: 10,
+            }],
+        );
+
+        let res = build_asset_burn_transactions(
+            &own_address,
+            &own_address,
+            &[input],
+            &server_info,
+            burn_asset_id,
+            6,
+        )
+        .unwrap();
+
+        let expected_packet = Packet {
+            groups: vec![AssetGroup {
+                asset_id: Some(burn_asset_id),
+                control_asset: None,
+                metadata: None,
+                inputs: vec![AssetInput {
+                    input_index: 0,
+                    amount: 10,
+                }],
+                outputs: vec![AssetOutput {
+                    output_index: 0,
+                    amount: 4,
+                }],
+            }],
+        };
+
+        assert_eq!(
+            res.ark_tx.unsigned_tx.output[asset_packet_index(&res.ark_tx)],
+            expected_packet.to_txout()
+        );
     }
 
     #[test]

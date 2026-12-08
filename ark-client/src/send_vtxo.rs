@@ -16,6 +16,7 @@ use ark_core::script::extract_checksig_pubkeys;
 use ark_core::script::spend_script;
 use ark_core::send::bind_pending_checkpoint_transactions;
 use ark_core::send::build_asset_send_transactions;
+use ark_core::send::ensure_asset_receivers_above_dust;
 use ark_core::send::sign_ark_transaction;
 use ark_core::send::sign_checkpoint_transaction;
 use ark_core::send::OffchainTransactions;
@@ -82,6 +83,11 @@ where
     ///
     /// The [`Txid`] of the resulting Ark transaction.
     pub async fn send(&self, receivers: Vec<SendReceiver>) -> Result<Txid, Error> {
+        // Refuse an asset receiver below dust before selecting coins: its output would be
+        // unspendable and the asset burned.
+        let server_info = self.server_info().await?;
+        ensure_asset_receivers_above_dust(&receivers, server_info.dust).map_err(Error::from)?;
+
         // Apply coin selection to satisfy the given `receivers`.
         let selected = self
             .auto_select_send_inputs(&receivers)
@@ -122,6 +128,9 @@ where
         vtxo_outpoints: &[OutPoint],
         receivers: Vec<SendReceiver>,
     ) -> Result<Txid, Error> {
+        let server_info = self.server_info().await?;
+        ensure_asset_receivers_above_dust(&receivers, server_info.dust).map_err(Error::from)?;
+
         // Resolve contract-annotated inputs for the `vtxo_outpoints` chosen by the caller.
         let selected = self
             .resolve_selected_send_inputs(vtxo_outpoints)
