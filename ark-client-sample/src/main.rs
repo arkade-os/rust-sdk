@@ -408,6 +408,8 @@ fn parse_delegator_pubkey(pk: &str) -> Result<bitcoin::XOnlyPublicKey> {
 async fn main() -> Result<()> {
     init_tracing();
 
+    // ring lacks post-quantum key exchange (deprecated since rustls 0.23.48); fine for a sample.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow!("failed to install crypto providers"))?;

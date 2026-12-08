@@ -2683,9 +2683,16 @@ mod digest_guard_tests {
         }
     }
 
+    /// The tests only talk to a local mock server, so ring's lack of post-quantum key exchange
+    /// (deprecated since rustls 0.23.48) doesn't matter here.
+    #[allow(deprecated)]
+    fn install_crypto_provider() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
     #[tokio::test]
     async fn server_info_uses_fresh_cache_without_refetching() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let mock = MockArkServer::default();
         let state = mock.state.clone();
@@ -2699,7 +2706,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn connect_rejects_invalid_checkpoint_tapscript() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let mock = MockArkServer::default();
         *mock.state.checkpoint_tapscript.lock().unwrap() = Some(String::new());
@@ -2743,7 +2750,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn refresh_rejects_invalid_checkpoint_tapscript_and_keeps_cached_info() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let mock = MockArkServer::default();
         let state = mock.state.clone();
@@ -2774,7 +2781,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn rejected_refresh_keeps_sending_the_cached_digest() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let mock = MockArkServer::default();
         let state = mock.state.clone();
@@ -2794,7 +2801,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn list_contracts_returns_wallet_contract_views() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let client = connect_test_client(MockArkServer::default()).await;
         let contracts = client.list_contracts().await.unwrap();
@@ -2806,7 +2813,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn boarding_addresses_include_default_row_when_scripts_overlap() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let client = connect_test_client(MockArkServer::default()).await;
         let addresses = client.get_boarding_addresses().await.unwrap();
@@ -2816,7 +2823,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn restore_contracts_rejects_zero_gap_limit() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let client = connect_test_client(MockArkServer::default()).await;
         let err = client.restore_contracts(0).await.unwrap_err();
@@ -2826,7 +2833,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn restore_contracts_reports_gap_limit_for_static_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let client = connect_test_client(MockArkServer::default()).await;
         let report = client.restore_contracts(20).await.unwrap();
@@ -2838,7 +2845,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn server_info_zero_ttl_always_refreshes() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let mock = MockArkServer::default();
         let state = mock.state.clone();
@@ -2854,7 +2861,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn server_info_refreshes_expired_cache_once_for_concurrent_callers() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let mock = MockArkServer::default();
         let state = mock.state.clone();
@@ -2872,7 +2879,7 @@ mod digest_guard_tests {
 
     #[tokio::test]
     async fn guarded_client_refreshes_info_and_does_not_retry_on_digest_mismatch() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let mock = MockArkServer::default();
         let state = mock.state.clone();

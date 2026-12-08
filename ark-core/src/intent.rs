@@ -340,34 +340,7 @@ pub(crate) fn build_proof_psbt(
     let first_input = inputs[0].clone();
     let script_pubkey = first_input.witness_utxo.script_pubkey.clone();
 
-    let to_spend_tx = {
-        let hash = message_hash(message.as_bytes());
-
-        let script_sig = ScriptBuf::builder()
-            .push_opcode(OP_PUSHBYTES_0)
-            .push_slice(hash.as_byte_array())
-            .into_script();
-
-        let output = TxOut {
-            value: Amount::ZERO,
-            script_pubkey,
-        };
-
-        Transaction {
-            version: Version::non_standard(0),
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::all_zeros(),
-                    vout: 0xFFFFFFFF,
-                },
-                script_sig,
-                sequence: Sequence::ZERO,
-                witness: Witness::default(),
-            }],
-            output: vec![output],
-        }
-    };
+    let to_spend_tx = to_spend_tx(message.as_bytes(), script_pubkey);
 
     let fake_outpoint = OutPoint {
         txid: to_spend_tx.compute_txid(),
@@ -452,6 +425,99 @@ pub(crate) fn build_proof_psbt(
 
 /// BIP-322 global PSBT field carrying the encoded message being signed.
 const PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE: u8 = 0x09;
+
+/// The BIP-322 `to_spend` transaction a proof for `encoded_message` commits to, spending from
+/// `script_pubkey`, the script of the proof's first real input.
+fn to_spend_tx(encoded_message: &[u8], script_pubkey: ScriptBuf) -> Transaction {
+    let hash = message_hash(encoded_message);
+
+    let script_sig = ScriptBuf::builder()
+        .push_opcode(OP_PUSHBYTES_0)
+        .push_slice(hash.as_byte_array())
+        .into_script();
+
+    Transaction {
+        version: Version::non_standard(0),
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::all_zeros(),
+                vout: 0xFFFFFFFF,
+            },
+            script_sig,
+            sequence: Sequence::ZERO,
+            witness: Witness::default(),
+        }],
+        output: vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey,
+        }],
+    }
+}
+
+/// The txid of the `to_spend` transaction a proof for `encoded_message` commits to, given the
+/// script of its first real input. `encoded_message` is [`IntentMessage::encode`]'s output, the
+/// string the server receives.
+pub fn to_spend_txid(encoded_message: &str, script_pubkey: &ScriptBuf) -> Txid {
+    to_spend_tx(encoded_message.as_bytes(), script_pubkey.clone()).compute_txid()
+}
+
+/// The checks the Ark server runs on a proof before looking at any signature: at least two
+/// inputs and one output, a witness UTXO on the first real input, and a first input spending
+/// output 0 of the `to_spend` transaction that commits to `encoded_message` and that witness
+/// UTXO's script.
+///
+/// A co-signer, such as a delegate that settles on a client's behalf, can refuse a proof that
+/// would fail at the server without a round trip. Signatures are not checked here.
+pub fn verify_proof_commitment(proof: &Psbt, encoded_message: &str) -> Result<(), Error> {
+    let tx = &proof.unsigned_tx;
+    let (Some(message_input), Some(_)) = (tx.input.first(), tx.input.get(1)) else {
+        return Err(Error::ad_hoc("intent proof needs at least two inputs"));
+    };
+    if tx.output.is_empty() {
+        return Err(Error::ad_hoc("intent proof needs at least one output"));
+    }
+    let Some(first_prevout) = proof
+        .inputs
+        .get(1)
+        .and_then(|input| input.witness_utxo.as_ref())
+    else {
+        return Err(Error::ad_hoc(
+            "intent proof is missing the witness utxo of input 1",
+        ));
+    };
+    let expected = to_spend_txid(encoded_message, &first_prevout.script_pubkey);
+    if message_input.previous_output.txid != expected {
+        return Err(Error::ad_hoc(
+            "intent proof's message input does not commit to the message",
+        ));
+    }
+    if message_input.previous_output.vout != 0 {
+        return Err(Error::ad_hoc(
+            "intent proof's message input must spend output 0",
+        ));
+    }
+    Ok(())
+}
+
+/// The encoded message a proof carries in its BIP-322 `PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE`
+/// field.
+///
+/// A co-signer can pass it to [`verify_proof_commitment`] instead of trusting a message received
+/// out of band, so the message checked is the one the proof travels with.
+pub fn signed_message(proof: &Psbt) -> Result<String, Error> {
+    let key = psbt::raw::Key {
+        type_value: PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE,
+        key: Vec::new(),
+    };
+    let bytes = proof
+        .unknown
+        .get(&key)
+        .ok_or_else(|| Error::ad_hoc("intent proof is missing the signed message field"))?;
+    String::from_utf8(bytes.clone())
+        .map_err(Error::ad_hoc)
+        .context("intent proof's signed message is not UTF-8")
+}
 
 fn message_hash(message: &[u8]) -> sha256::Hash {
     const TAG: &[u8] = b"ark-intent-proof-message";
@@ -764,6 +830,96 @@ mod tests {
             psbt.unknown.get(&key),
             Some(&message.encode().unwrap().into_bytes())
         );
+    }
+
+    /// A proof straight from [`make_intent`] passes the server's pre-signature checks, and the
+    /// same proof fails them for any other message or first-input script.
+    #[test]
+    fn a_proof_commits_to_its_message_and_first_input_script() {
+        use bitcoin::opcodes::OP_TRUE;
+        use bitcoin::taproot::LeafVersion;
+        use bitcoin::taproot::TaprootBuilder;
+
+        let secp = secp256k1::Secp256k1::new();
+        let internal_key = XOnlyPublicKey::from_str(
+            "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0",
+        )
+        .unwrap();
+        let leaf = ScriptBuf::builder().push_opcode(OP_TRUE).into_script();
+        let spend_info = TaprootBuilder::new()
+            .add_leaf(0, leaf.clone())
+            .unwrap()
+            .finalize(&secp, internal_key)
+            .unwrap();
+        let control_block = spend_info
+            .control_block(&(leaf.clone(), LeafVersion::TapScript))
+            .unwrap();
+        let input = Input::new(
+            OutPoint::null(),
+            Sequence::MAX,
+            None,
+            TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::new_p2tr_tweaked(spend_info.output_key()),
+            },
+            vec![leaf.clone()],
+            (leaf, control_block),
+            false,
+            false,
+            Vec::new(),
+        );
+        let message = IntentMessage::Delete {
+            expire_at: 1762862054,
+        };
+        let intent = make_intent(
+            |_, _| Ok(vec![]),
+            |_, _| unreachable!("no onchain input"),
+            vec![input],
+            vec![],
+            message,
+        )
+        .unwrap();
+        let encoded = intent.serialize_message().unwrap();
+
+        verify_proof_commitment(&intent.proof, &encoded).unwrap();
+        assert_eq!(signed_message(&intent.proof).unwrap(), encoded);
+
+        let mut no_message = intent.proof.clone();
+        no_message.unknown.clear();
+        assert!(signed_message(&no_message).is_err());
+
+        let other = IntentMessage::Delete {
+            expire_at: 1762862055,
+        }
+        .encode()
+        .unwrap();
+        assert!(verify_proof_commitment(&intent.proof, &other).is_err());
+
+        let mut other_script = intent.proof.clone();
+        other_script.inputs[1].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::new_op_return([]),
+        });
+        assert!(verify_proof_commitment(&other_script, &encoded).is_err());
+
+        let mut wrong_vout = intent.proof.clone();
+        wrong_vout.unsigned_tx.input[0].previous_output.vout = 1;
+        assert!(verify_proof_commitment(&wrong_vout, &encoded).is_err());
+
+        let mut no_prevout = intent.proof.clone();
+        no_prevout.inputs[1].witness_utxo = None;
+        assert!(verify_proof_commitment(&no_prevout, &encoded).is_err());
+
+        let mut no_outputs = intent.proof.clone();
+        no_outputs.unsigned_tx.output.clear();
+        no_outputs.outputs.clear();
+        assert!(verify_proof_commitment(&no_outputs, &encoded).is_err());
+
+        // Only the message input: nothing commits to a real VTXO.
+        let mut one_input = intent.proof;
+        one_input.unsigned_tx.input.truncate(1);
+        one_input.inputs.truncate(1);
+        assert!(verify_proof_commitment(&one_input, &encoded).is_err());
     }
 
     #[test]
