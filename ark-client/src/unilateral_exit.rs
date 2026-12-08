@@ -26,9 +26,6 @@ use bitcoin::TxOut;
 use bitcoin::Txid;
 use std::collections::HashSet;
 
-/// Bitcoin Core's default `minrelaytxfee`, in sat/vB.
-const MIN_RELAY_FEE_RATE_SAT_PER_VB: f64 = 1.0;
-
 /// How many times [`Client::send_on_chain`] rebuilds its transaction to settle on a fee.
 const MAX_FEE_ROUNDS: usize = 5;
 
@@ -284,8 +281,6 @@ where
         let fee_rate = timeout_op(self.inner.timeout, self.blockchain().get_fee_rate())
             .await
             .context("failed to get fee rate")??;
-        // Never go below the default minimum relay fee rate.
-        let fee_rate = fee_rate.max(MIN_RELAY_FEE_RATE_SAT_PER_VB);
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 
