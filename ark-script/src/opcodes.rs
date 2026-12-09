@@ -1,14 +1,14 @@
 //! Arkade extension opcode constants and name lookup.
 //!
-//! Arkade opcodes occupy byte value `0xb3` (repurposed NOP4) and bytes between `0xbb` and
-//! `0xf8`, which overlap with Bitcoin's `OP_NOP4` and `OP_RETURN_*` opcodes. The table matches
+//! Arkade opcodes occupy bytes `0xb3` (repurposed NOP4), `0xbb` and `0xc3`–`0xf8` (with gaps at
+//! `0xd0` and `0xdd`–`0xdf`), which overlap with Bitcoin's `OP_NOP4` and `OP_RETURN_*` opcodes. The table matches
 //! the TypeScript SDK's `ARKADE_OP` (`ts-sdk/src/arkade/opcodes.ts`). When these
 //! bytes appear in an arkade context they carry the extension semantics instead.
 
 use bitcoin::Opcode;
 
 /// Arkade extension opcodes, aliased to the matching `bitcoin` crate opcode
-/// by byte value (arkade repurposes `OP_NOP4` and `OP_RETURN_196..=OP_RETURN_245`).
+/// by byte value (arkade repurposes `OP_NOP4`, `OP_RETURN_187` and `OP_RETURN_195..=OP_RETURN_248`).
 ///
 /// Use these with [`bitcoin::script::Builder::push_opcode`] to build
 /// arkade-aware scripts.
@@ -287,7 +287,9 @@ mod tests {
         assert_eq!(op::INSPECTINPUTPACKET.to_u8(), 0xf5);
     }
 
-    /// The TypeScript SDK's `ARKADE_OP` table (ts-sdk `src/arkade/opcodes.ts`), byte for byte.
+    /// The TypeScript SDK's `ARKADE_OP` table (ts-sdk `src/arkade/opcodes.ts`), byte for byte,
+    /// without its alias `MERKLEBRANCHROOT` (0xb3, named `MERKLEBRANCHVERIFY` here; the alias
+    /// resolves through `opcode_from_name`).
     const TS_SDK_ARKADE_OP: &[(&str, u8)] = &[
         ("MERKLEBRANCHVERIFY", 0xb3),
         ("PUT", 0xbb),
