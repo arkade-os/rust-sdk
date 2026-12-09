@@ -1170,7 +1170,8 @@ async fn settle(
                         script_pubkey: boarding_output.script_pubkey(),
                     },
                     boarding_output.tapscripts(),
-                    boarding_output.exit_spend_info(),
+                    // arkd refuses intents spending through a CSV leaf.
+                    boarding_output.forfeit_spend_info(),
                     true,
                     false,
                     Vec::new(),
@@ -1190,7 +1191,7 @@ async fn settle(
                         script_pubkey: vtxo.script_pubkey(),
                     },
                     vtxo.tapscripts(),
-                    vtxo.exit_spend_info()?,
+                    vtxo.forfeit_spend_info()?,
                     false,
                     virtual_tx_outpoint.is_swept,
                     virtual_tx_outpoint.assets.clone(),
