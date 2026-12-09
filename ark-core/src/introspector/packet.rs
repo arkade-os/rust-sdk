@@ -12,7 +12,8 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::io::Read;
 
-const PACKET_TYPE: u8 = 0x01;
+/// The extension packet type of an introspector (Arkade Script) packet.
+pub const PACKET_TYPE: u8 = 0x01;
 const MAX_ENTRY_COUNT: usize = 1_000;
 const MAX_SCRIPT_LENGTH: usize = 10_000;
 const MAX_WITNESS_LENGTH: usize = 1_000_000;

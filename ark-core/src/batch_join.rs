@@ -83,6 +83,19 @@ pub trait BatchServer {
     ) -> impl Future<Output = Result<(), Self::Error>>;
 }
 
+/// The intent calls on the Ark server that go with [`BatchServer`].
+///
+/// Implemented by `ark_grpc::Client` and `ark_rest::Client`.
+pub trait IntentServer {
+    type Error: fmt::Display;
+
+    /// Register `intent` and return its ID.
+    fn register_intent(&self, intent: Intent) -> impl Future<Output = Result<String, Self::Error>>;
+
+    /// Delete the queued intents spending the inputs of the delete proof `intent`.
+    fn delete_intent(&self, intent: Intent) -> impl Future<Output = Result<(), Self::Error>>;
+}
+
 /// How the VTXO inputs of the intent are forfeited.
 #[derive(Debug, Clone, Copy)]
 pub enum Forfeits<'a> {
