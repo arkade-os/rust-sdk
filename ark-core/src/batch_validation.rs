@@ -221,7 +221,7 @@ fn validate_edges(
 
 /// The script of the output that `tx` spends, as its cosigners and the operator agreed it: the
 /// aggregate key of the cosigners, tweaked with the operator's sweep leaf.
-fn cosigners_output_script(
+pub(crate) fn cosigners_output_script(
     secp: &Secp256k1<All>,
     sweep_script: &TreeTxOutputScript,
     tx: &Psbt,

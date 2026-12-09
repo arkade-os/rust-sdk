@@ -13,34 +13,23 @@ use crate::Client;
 use crate::Error;
 use crate::GetVtxosRequestFilter;
 use ark_core::batch;
-use ark_core::batch::aggregate_nonces;
-use ark_core::batch::complete_delegate_forfeit_txs;
-use ark_core::batch::create_and_sign_forfeit_txs;
 use ark_core::batch::create_asset_preservation_packet;
-use ark_core::batch::generate_nonce_tree;
-use ark_core::batch::sign_batch_tree_tx;
-use ark_core::batch::sign_commitment_psbt;
 use ark_core::batch::Delegate;
-use ark_core::batch::NonceKps;
-use ark_core::batch_validation::validate_batch_outputs;
-use ark_core::batch_validation::validate_connectors_tx_graph;
-use ark_core::batch_validation::validate_vtxo_tx_graph;
+use ark_core::batch_join::join_batch;
+use ark_core::batch_join::no_boarding_inputs;
+use ark_core::batch_join::Forfeits;
+use ark_core::batch_join::JoinBatch;
 use ark_core::contract::SpendPathKind;
 use ark_core::intent;
 use ark_core::script::extract_checksig_pubkeys;
 use ark_core::script::spend_script;
 use ark_core::server;
-use ark_core::server::BatchTreeEventType;
-use ark_core::server::PartialSigTree;
 use ark_core::server::StreamEvent;
 use ark_core::ArkAddress;
 use ark_core::ArkNote;
 use ark_core::ExplorerUtxo;
-use ark_core::TxGraph;
 use backon::ExponentialBuilder;
 use backon::Retryable;
-use bitcoin::hashes::sha256;
-use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::key::Keypair;
 use bitcoin::key::Secp256k1;
@@ -55,10 +44,10 @@ use bitcoin::Psbt;
 use bitcoin::TxOut;
 use bitcoin::Txid;
 use bitcoin::XOnlyPublicKey;
+use futures::Stream;
 use futures::StreamExt;
 use rand::CryptoRng;
 use rand::Rng;
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 impl<B, W> Client<B, W>
@@ -832,6 +821,22 @@ where
 
         let server_info = self.server_info().await?;
 
+        let own_cosigner_kps = [own_cosigner_kp];
+
+        let topics = delegate
+            .forfeit_psbts
+            .iter()
+            .map(|psbt| psbt.unsigned_tx.input[0].previous_output.to_string())
+            .chain(
+                own_cosigner_kps
+                    .iter()
+                    .map(|kp| kp.public_key().serialize().to_lower_hex_string()),
+            )
+            .collect();
+
+        // Subscribed before registering: a batch that starts in between would otherwise go unseen.
+        let mut events = self.batch_events(topics).await?;
+
         // Register the pre-signed intent
         let intent_id = timeout_op(
             self.inner.timeout,
@@ -843,440 +848,32 @@ where
 
         tracing::debug!(intent_id, "Registered delegated intent");
 
-        let network_client = self.network_client();
-
-        #[derive(Debug, PartialEq, Eq)]
-        enum Step {
-            Start,
-            BatchStarted,
-            BatchSigningStarted,
-            Finalized,
-        }
-
-        impl Step {
-            fn next(&self) -> Step {
-                match self {
-                    Step::Start => Step::BatchStarted,
-                    Step::BatchStarted => Step::BatchSigningStarted,
-                    Step::BatchSigningStarted => Step::Finalized,
-                    Step::Finalized => Step::Finalized,
-                }
-            }
-        }
-
-        let mut step = Step::Start;
-
-        let own_cosigner_kps = [own_cosigner_kp];
-        let own_cosigner_pks = own_cosigner_kps
-            .iter()
-            .map(|k| k.public_key())
-            .collect::<Vec<_>>();
-
-        let mut batch_id: Option<String> = None;
-
-        let vtxo_input_outpoints = delegate
-            .forfeit_psbts
-            .iter()
-            .map(|psbt| psbt.unsigned_tx.input[0].previous_output)
-            .collect::<Vec<_>>();
-
-        let topics = vtxo_input_outpoints
-            .iter()
-            .map(ToString::to_string)
-            .chain(
-                own_cosigner_pks
-                    .iter()
-                    .map(|pk| pk.serialize().to_lower_hex_string()),
-            )
-            .collect();
-
-        let mut stream = network_client.get_event_stream(topics).await?;
-
-        let (ark_forfeit_pk, _) = server_info.forfeit_pk.x_only_public_key();
-
-        let mut unsigned_commitment_tx = None;
-
-        let mut vtxo_batch_tree_graph_chunks = Some(Vec::new());
-        let mut vtxo_batch_tree_graph: Option<TxGraph> = None;
-
-        let mut connectors_graph_chunks = Some(Vec::new());
-        let mut batch_expiry = None;
-
-        let mut agg_nonce_pks = HashMap::new();
-
-        let mut our_nonce_trees: Option<HashMap<Keypair, NonceKps>> = None;
-
-        loop {
-            match timeout_op(self.inner.timeout, stream.next())
-                .await
-                .context("timed out waiting for batch event")?
-            {
-                Some(Ok(event)) => match event {
-                    StreamEvent::BatchStarted(e) => {
-                        if step != Step::Start {
-                            continue;
-                        }
-
-                        let hash = sha256::Hash::hash(intent_id.as_bytes());
-                        let hash = hash.as_byte_array().to_vec().to_lower_hex_string();
-
-                        if e.intent_id_hashes.iter().any(|h| h == &hash) {
-                            timeout_op(
-                                self.inner.timeout,
-                                self.network_client()
-                                    .confirm_registration(intent_id.clone()),
-                            )
-                            .await
-                            .context("failed to confirm intent registration")??;
-
-                            tracing::info!(batch_id = e.id, intent_id, "Intent ID found for batch");
-
-                            batch_id = Some(e.id);
-
-                            step = Step::BatchStarted;
-
-                            batch_expiry = Some(e.batch_expiry);
-                        } else {
-                            tracing::debug!(
-                                batch_id = e.id,
-                                intent_id,
-                                "Intent ID not found for batch"
-                            );
-                        }
-                    }
-                    StreamEvent::TreeTx(e) => {
-                        if step != Step::BatchStarted && step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        match e.batch_tree_event_type {
-                            BatchTreeEventType::Vtxo => {
-                                match &mut vtxo_batch_tree_graph_chunks {
-                                    Some(vtxo_batch_tree_graph_chunks) => {
-                                        tracing::debug!("Got new VTXO batch-tree graph chunk");
-
-                                        vtxo_batch_tree_graph_chunks.push(e.tx_graph_chunk)
-                                    }
-                                    None => {
-                                        return Err(Error::ark_server(
-                                            "received unexpected VTXO batch-tree graph chunk",
-                                        ));
-                                    }
-                                };
-                            }
-                            BatchTreeEventType::Connector => {
-                                match connectors_graph_chunks {
-                                    Some(ref mut connectors_graph_chunks) => {
-                                        tracing::debug!("Got new connectors graph chunk");
-
-                                        connectors_graph_chunks.push(e.tx_graph_chunk)
-                                    }
-                                    None => {
-                                        return Err(Error::ark_server(
-                                            "received unexpected connectors graph chunk",
-                                        ));
-                                    }
-                                };
-                            }
-                        }
-                    }
-                    StreamEvent::TreeSignature(e) => {
-                        if step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        match e.batch_tree_event_type {
-                            BatchTreeEventType::Vtxo => {
-                                match vtxo_batch_tree_graph {
-                                    Some(ref mut vtxo_batch_tree_graph) => {
-                                        vtxo_batch_tree_graph.apply(|graph| {
-                                            if graph.root().unsigned_tx.compute_txid() != e.txid {
-                                                Ok(true)
-                                            } else {
-                                                graph.set_signature(e.signature);
-
-                                                Ok(false)
-                                            }
-                                        })?;
-                                    }
-                                    None => {
-                                        return Err(Error::ark_server(
-                                            "received batch-tree signature without transaction graph",
-                                        ));
-                                    }
-                                };
-                            }
-                            BatchTreeEventType::Connector => {
-                                return Err(Error::ark_server(
-                                    "received batch-tree signature for connector tree",
-                                ));
-                            }
-                        }
-                    }
-                    StreamEvent::TreeSigningStarted(e) => {
-                        if step != Step::BatchStarted {
-                            continue;
-                        }
-
-                        let chunks = vtxo_batch_tree_graph_chunks.take().ok_or(Error::ark_server(
-                            "received batch-tree signing started event without VTXO batch-tree graph chunks",
-                        ))?;
-                        vtxo_batch_tree_graph =
-                            Some(TxGraph::new(chunks).map_err(Error::from).context(
-                                "failed to build VTXO batch-tree graph before generating nonces",
-                            )?);
-
-                        validate_batch(
-                            vtxo_batch_tree_graph.as_ref().expect("just built"),
-                            &e.unsigned_commitment_tx,
-                            batch_expiry,
-                            ark_forfeit_pk,
-                            &delegate.intent,
-                        )?;
-
-                        tracing::info!(batch_id = e.id, "Batch signing started");
-
-                        for own_cosigner_pk in own_cosigner_pks.iter() {
-                            if !&e.cosigners_pubkeys.iter().any(|p| p == own_cosigner_pk) {
-                                return Err(Error::ark_server(format!(
-                                    "own cosigner PK is not present in cosigner PKs: {own_cosigner_pk}"
-                                )));
-                            }
-                        }
-
-                        let mut our_nonce_tree_map = HashMap::new();
-                        for own_cosigner_kp in own_cosigner_kps {
-                            let own_cosigner_pk = own_cosigner_kp.public_key();
-                            let nonce_tree = generate_nonce_tree(
-                                rng,
-                                vtxo_batch_tree_graph
-                                    .as_ref()
-                                    .expect("VTXO batch-tree graph"),
-                                own_cosigner_pk,
-                                &e.unsigned_commitment_tx,
-                            )
-                            .map_err(Error::from)
-                            .context("failed to generate VTXO nonce tree")?;
-
-                            tracing::info!(
-                                cosigner_pk = %own_cosigner_pk,
-                                "Submitting nonce tree for cosigner PK"
-                            );
-
-                            network_client
-                                .submit_tree_nonces(
-                                    &e.id,
-                                    own_cosigner_pk,
-                                    nonce_tree.to_nonce_pks(),
-                                )
-                                .await
-                                .map_err(Error::ark_server)
-                                .context("failed to submit VTXO nonce tree")?;
-
-                            our_nonce_tree_map.insert(own_cosigner_kp, nonce_tree);
-                        }
-
-                        unsigned_commitment_tx = Some(e.unsigned_commitment_tx);
-                        our_nonce_trees = Some(our_nonce_tree_map);
-
-                        step = step.next();
-                    }
-                    StreamEvent::TreeNonces(e) => {
-                        if step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        let tree_tx_nonce_pks = e.nonces;
-
-                        let cosigner_pk = match tree_tx_nonce_pks.0.iter().find(|(pk, _)| {
-                            own_cosigner_pks
-                                .iter()
-                                .any(|p| &&p.x_only_public_key().0 == pk)
-                        }) {
-                            Some((pk, _)) => *pk,
-                            None => {
-                                tracing::debug!(
-                                    batch_id = e.id,
-                                    txid = %e.txid,
-                                    "Received irrelevant TreeNonces event"
-                                );
-
-                                continue;
-                            }
-                        };
-
-                        tracing::debug!(
-                            batch_id = e.id,
-                            txid = %e.txid,
-                            %cosigner_pk,
-                            "Received TreeNonces event"
-                        );
-
-                        let agg_nonce_pk = aggregate_nonces(tree_tx_nonce_pks);
-
-                        agg_nonce_pks.insert(e.txid, agg_nonce_pk);
-
-                        if vtxo_batch_tree_graph.is_none() {
-                            let chunks = vtxo_batch_tree_graph_chunks.take().ok_or(Error::ark_server(
-                                "received batch-tree nonces event without VTXO batch-tree graph chunks",
-                            ))?;
-                            vtxo_batch_tree_graph = Some(
-                                TxGraph::new(chunks)
-                                    .map_err(Error::from)
-                                    .context("failed to build VTXO batch-tree graph before batch-tree signing")?,
-                            );
-                        }
-                        let vtxo_batch_tree_graph_ref =
-                            vtxo_batch_tree_graph.as_ref().expect("just populated");
-
-                        if agg_nonce_pks.len() == vtxo_batch_tree_graph_ref.nb_of_nodes() {
-                            let cosigner_kp = own_cosigner_kps
-                                .iter()
-                                .find(|kp| kp.public_key().x_only_public_key().0 == cosigner_pk)
-                                .ok_or_else(|| {
-                                    Error::ad_hoc("no cosigner keypair to sign for own PK")
-                                })?;
-
-                            let our_nonce_trees = our_nonce_trees.as_mut().ok_or(
-                                Error::ark_server("missing nonce trees during batch protocol"),
-                            )?;
-
-                            let our_nonce_tree =
-                                our_nonce_trees
-                                    .get_mut(cosigner_kp)
-                                    .ok_or(Error::ark_server(
-                                        "missing nonce tree during batch protocol",
-                                    ))?;
-
-                            let unsigned_commitment_tx = unsigned_commitment_tx
-                                .as_ref()
-                                .ok_or_else(|| Error::ad_hoc("missing commitment TX"))?;
-
-                            let batch_expiry = batch_expiry
-                                .ok_or_else(|| Error::ad_hoc("missing batch expiry"))?;
-
-                            let mut partial_sig_tree = PartialSigTree::default();
-                            for (txid, _) in vtxo_batch_tree_graph_ref.as_map() {
-                                let agg_nonce_pk = agg_nonce_pks.get(&txid).ok_or_else(|| {
-                                    Error::ad_hoc(format!(
-                                        "missing aggregated nonce PK for TX {txid}"
-                                    ))
-                                })?;
-
-                                let sigs = sign_batch_tree_tx(
-                                    txid,
-                                    batch_expiry,
-                                    ark_forfeit_pk,
-                                    cosigner_kp,
-                                    *agg_nonce_pk,
-                                    vtxo_batch_tree_graph_ref,
-                                    unsigned_commitment_tx,
-                                    our_nonce_tree,
-                                )
-                                .map_err(Error::from)
-                                .context("failed to sign VTXO batch-tree transactions")?;
-
-                                partial_sig_tree.0.extend(sigs.0);
-                            }
-
-                            network_client
-                                .submit_tree_signatures(
-                                    &e.id,
-                                    cosigner_kp.public_key(),
-                                    partial_sig_tree,
-                                )
-                                .await
-                                .map_err(Error::ark_server)
-                                .context("failed to submit VTXO batch-tree signatures")?;
-                        }
-                    }
-                    StreamEvent::TreeNoncesAggregated(e) => {
-                        tracing::debug!(batch_id = e.id, "Batch combined nonces generated");
-                    }
-                    StreamEvent::BatchFinalization(e) => {
-                        if step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        tracing::debug!(
-                            commitment_txid = %e.commitment_tx.unsigned_tx.compute_txid(),
-                            "Batch finalization started (delegate)"
-                        );
-
-                        check_finalized_commitment_tx(
-                            unsigned_commitment_tx.as_ref(),
-                            &e.commitment_tx,
-                            &delegate.intent,
-                        )?;
-
-                        let chunks = connectors_graph_chunks.take().ok_or(Error::ark_server(
-                            "received batch finalization event without connectors",
-                        ))?;
-
-                        if chunks.is_empty() {
-                            tracing::debug!(batch_id = e.id, "No delegated forfeit transactions");
-                        } else {
-                            let connectors_graph = TxGraph::new(chunks)
-                                .map_err(Error::from)
-                                .context(
-                                "failed to build connectors graph before completing forfeit TXs",
-                            )?;
-
-                            validate_connectors_tx_graph(&connectors_graph, &e.commitment_tx)
-                                .map_err(Error::from)
-                                .context("invalid connector tree")?;
-
-                            tracing::debug!(
-                                batch_id = e.id,
-                                "Completing delegated forfeit transactions"
-                            );
-
-                            let signed_forfeit_psbts = complete_delegate_forfeit_txs(
-                                &delegate.forfeit_psbts,
-                                &connectors_graph.leaves(),
-                            )?;
-
-                            network_client
-                                .submit_signed_forfeit_txs(signed_forfeit_psbts, None)
-                                .await?;
-                        }
-
-                        step = step.next();
-                    }
-                    StreamEvent::BatchFinalized(e) => {
-                        if step != Step::Finalized {
-                            continue;
-                        }
-
-                        let commitment_txid = e.commitment_txid;
-
-                        tracing::info!(batch_id = e.id, %commitment_txid, "Delegated batch finalized");
-
-                        return Ok(commitment_txid);
-                    }
-                    StreamEvent::BatchFailed(ref e) => {
-                        if Some(&e.id) == batch_id.as_ref() {
-                            return Err(Error::ark_server(format!(
-                                "batch failed {}: {}",
-                                e.id, e.reason
-                            )));
-                        }
-
-                        tracing::debug!("Unrelated batch failed: {e:?}");
-                    }
-                    StreamEvent::Heartbeat => {}
-                    StreamEvent::StreamStarted(_) => {}
-                },
-                Some(Err(e)) => {
-                    tracing::error!("Got error from event stream");
-
-                    return Err(Error::ark_server(e));
-                }
-                None => {
-                    return Err(Error::ark_server("dropped batch event stream"));
-                }
-            }
-        }
+        let (server_forfeit_pk, _) = server_info.forfeit_pk.x_only_public_key();
+
+        let commitment_txid = join_batch(
+            &self.network_client(),
+            &mut events,
+            rng,
+            JoinBatch {
+                intent_id: &intent_id,
+                intent: &delegate.intent,
+                cosigner_kps: &own_cosigner_kps,
+                forfeits: Forfeits::PreSigned(&delegate.forfeit_psbts),
+                onchain_inputs: &[],
+                server_forfeit_pk,
+                server_forfeit_address: &server_info.forfeit_address,
+                dust: server_info.dust,
+            },
+            |_: &mut psbt::Input, _: secp256k1::Message| {
+                Err(ark_core::Error::ad_hoc("delegated forfeits are pre-signed"))
+            },
+            no_boarding_inputs,
+        )
+        .await?;
+
+        tracing::info!(%commitment_txid, "Delegated batch finalized");
+
+        Ok(commitment_txid)
     }
 
     /// Get all the [`batch::OnChainInput`]s and [`batch::VtxoInput`]s that can be used to join an
@@ -1876,9 +1473,20 @@ where
             .map(|k| k.public_key())
             .collect::<Vec<_>>();
 
-        let secp = Secp256k1::new();
-
-        let mut step = Step::Start;
+        // Subscribed before registering: a batch that starts in between would otherwise go
+        // unseen. arkd sends `BatchFailed` to the inputs of the failed batch, boarding inputs
+        // included.
+        let topics = vtxo_input_outpoints
+            .iter()
+            .chain(onchain_input_outpoints.iter())
+            .map(ToString::to_string)
+            .chain(
+                own_cosigner_pks
+                    .iter()
+                    .map(|pk| pk.serialize().to_lower_hex_string()),
+            )
+            .collect();
+        let mut events = self.batch_events(topics).await?;
 
         // Kept to delete this intent again if the batch does not complete.
         let cleanup_onchain_inputs = onchain_inputs.clone();
@@ -1947,473 +1555,41 @@ where
         };
 
         let outcome: Result<Txid, Error> = async {
-        tracing::debug!(
-            intent_id,
-            ?onchain_input_outpoints,
-            ?vtxo_input_outpoints,
-            ?outputs,
-            "Registered intent for batch"
-        );
-
-        let network_client = self.network_client();
-
-        let mut batch_id: Option<String> = None;
-
-        let topics = vtxo_input_outpoints
-            .iter()
-            .map(ToString::to_string)
-            .chain(
-                own_cosigner_pks
-                    .iter()
-                    .map(|pk| pk.serialize().to_lower_hex_string()),
-            )
-            .collect();
-
-        let mut stream = network_client.get_event_stream(topics).await?;
-
-        let (ark_forfeit_pk, _) = server_info.forfeit_pk.x_only_public_key();
-
-        let mut unsigned_commitment_tx = None;
-
-        let mut vtxo_batch_tree_graph_chunks = Some(Vec::new());
-        let mut vtxo_batch_tree_graph: Option<TxGraph> = None;
-
-        let mut connectors_graph_chunks = Some(Vec::new());
-        let mut batch_expiry = None;
-
-        let mut agg_nonce_pks = HashMap::new();
-
-        let mut our_nonce_trees: Option<HashMap<Keypair, NonceKps>> = None;
-        loop {
-            match timeout_op(self.inner.timeout, stream.next())
-                .await
-                .context("timed out waiting for batch event")?
-            {
-                Some(Ok(event)) => match event {
-                    StreamEvent::BatchStarted(e) => {
-                        if step != Step::Start {
-                            continue;
-                        }
-
-                        let hash = sha256::Hash::hash(intent_id.as_bytes());
-                        let hash = hash.as_byte_array().to_vec().to_lower_hex_string();
-
-                        if e.intent_id_hashes.iter().any(|h| h == &hash) {
-                            timeout_op(
-                                self.inner.timeout,
-                                self.network_client()
-                                    .confirm_registration(intent_id.clone()),
-                            )
-                            .await
-                            .context("failed to confirm intent registration")??;
-
-                            tracing::info!(batch_id = e.id, intent_id, "Intent ID found for batch");
-
-                            batch_id = Some(e.id);
-
-                            // Depending on whether we are generating new VTXOs or not, we continue
-                            // with a different step in the state machine.
-                            step = match outputs
-                                .iter()
-                                .any(|o| matches!(o, intent::Output::Offchain(_)))
-                            {
-                                true => Step::BatchStarted,
-                                false => Step::BatchSigningStarted,
-                            };
-
-                            batch_expiry = Some(e.batch_expiry);
-                        } else {
-                            tracing::debug!(
-                                batch_id = e.id,
-                                intent_id,
-                                "Intent ID not found for batch"
-                            );
-                        }
-                    }
-                    StreamEvent::TreeTx(e) => {
-                        if step != Step::BatchStarted && step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        match e.batch_tree_event_type {
-                            BatchTreeEventType::Vtxo => {
-                                match &mut vtxo_batch_tree_graph_chunks {
-                                    Some(vtxo_batch_tree_graph_chunks) => {
-                                        tracing::debug!("Got new VTXO batch-tree graph chunk");
-
-                                        vtxo_batch_tree_graph_chunks.push(e.tx_graph_chunk)
-                                    }
-                                    None => {
-                                        return Err(Error::ark_server(
-                                            "received unexpected VTXO batch-tree graph chunk",
-                                        ));
-                                    }
-                                };
-                            }
-                            BatchTreeEventType::Connector => {
-                                match connectors_graph_chunks {
-                                    Some(ref mut connectors_graph_chunks) => {
-                                        tracing::debug!("Got new connectors graph chunk");
-
-                                        connectors_graph_chunks.push(e.tx_graph_chunk)
-                                    }
-                                    None => {
-                                        return Err(Error::ark_server(
-                                            "received unexpected connectors graph chunk",
-                                        ));
-                                    }
-                                };
-                            }
-                        }
-                    }
-                    StreamEvent::TreeSignature(e) => {
-                        if step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        match e.batch_tree_event_type {
-                            BatchTreeEventType::Vtxo => {
-                                match vtxo_batch_tree_graph {
-                                    Some(ref mut vtxo_batch_tree_graph) => {
-                                        vtxo_batch_tree_graph.apply(|graph| {
-                                            if graph.root().unsigned_tx.compute_txid() != e.txid {
-                                                Ok(true)
-                                            } else {
-                                                graph.set_signature(e.signature);
-
-                                                Ok(false)
-                                            }
-                                        })?;
-                                    }
-                                    None => {
-                                        return Err(Error::ark_server(
-                                            "received batch-tree signature without transaction graph",
-                                        ));
-                                    }
-                                };
-                            }
-                            BatchTreeEventType::Connector => {
-                                return Err(Error::ark_server(
-                                    "received batch-tree signature for connector tree",
-                                ));
-                            }
-                        }
-                    }
-                    StreamEvent::TreeSigningStarted(e) => {
-                        if step != Step::BatchStarted {
-                            continue;
-                        }
-
-                        let chunks = vtxo_batch_tree_graph_chunks.take().ok_or(Error::ark_server(
-                            "received batch-tree signing started event without VTXO batch-tree graph chunks",
-                        ))?;
-                        vtxo_batch_tree_graph =
-                            Some(TxGraph::new(chunks).map_err(Error::from).context(
-                                "failed to build VTXO batch-tree graph before generating nonces",
-                            )?);
-
-                        validate_batch(
-                            vtxo_batch_tree_graph.as_ref().expect("just built"),
-                            &e.unsigned_commitment_tx,
-                            batch_expiry,
-                            ark_forfeit_pk,
-                            &intent,
-                        )?;
-
-                        tracing::info!(batch_id = e.id, "Batch signing started");
-
-                        for own_cosigner_pk in own_cosigner_pks.iter() {
-                            if !&e.cosigners_pubkeys.iter().any(|p| p == own_cosigner_pk) {
-                                return Err(Error::ark_server(format!(
-                                    "own cosigner PK is not present in cosigner PKs: {own_cosigner_pk}"
-                                )));
-                            }
-                        }
-
-                        // We generate and submit a nonce tree for every cosigner key we provide.
-                        let mut our_nonce_tree_map = HashMap::new();
-                        for own_cosigner_kp in own_cosigner_kps {
-                            let own_cosigner_pk = own_cosigner_kp.public_key();
-                            let nonce_tree = generate_nonce_tree(
-                                rng,
-                                vtxo_batch_tree_graph
-                                    .as_ref()
-                                    .expect("VTXO batch-tree graph"),
-                                own_cosigner_pk,
-                                &e.unsigned_commitment_tx,
-                            )
-                            .map_err(Error::from)
-                            .context("failed to generate VTXO nonce tree")?;
-
-                            tracing::info!(
-                                cosigner_pk = %own_cosigner_pk,
-                                "Submitting nonce tree for cosigner PK"
-                            );
-
-                            network_client
-                                .submit_tree_nonces(
-                                    &e.id,
-                                    own_cosigner_pk,
-                                    nonce_tree.to_nonce_pks(),
-                                )
-                                .await
-                                .map_err(Error::ark_server)
-                                .context("failed to submit VTXO nonce tree")?;
-
-                            our_nonce_tree_map.insert(own_cosigner_kp, nonce_tree);
-                        }
-
-                        unsigned_commitment_tx = Some(e.unsigned_commitment_tx);
-                        our_nonce_trees = Some(our_nonce_tree_map);
-
-                        step = step.next();
-                    }
-                    StreamEvent::TreeNonces(e) => {
-                        if step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        let tree_tx_nonce_pks = e.nonces;
-
-                        let cosigner_pk = match tree_tx_nonce_pks.0.iter().find(|(pk, _)| {
-                            own_cosigner_pks
-                                .iter()
-                                .any(|p| &&p.x_only_public_key().0 == pk)
-                        }) {
-                            Some((pk, _)) => *pk,
-                            None => {
-                                tracing::debug!(
-                                    batch_id = e.id,
-                                    txid = %e.txid,
-                                    "Received irrelevant TreeNonces event"
-                                );
-
-                                continue;
-                            }
-                        };
-
-                        tracing::debug!(
-                            batch_id = e.id,
-                            txid = %e.txid,
-                            %cosigner_pk,
-                            "Received TreeNonces event"
-                        );
-
-                        let agg_nonce_pk = aggregate_nonces(tree_tx_nonce_pks);
-
-                        agg_nonce_pks.insert(e.txid, agg_nonce_pk);
-
-                        if vtxo_batch_tree_graph.is_none() {
-                            let chunks = vtxo_batch_tree_graph_chunks.take().ok_or(Error::ark_server(
-                                "received batch-tree nonces event without VTXO batch-tree graph chunks",
-                            ))?;
-                            vtxo_batch_tree_graph = Some(
-                                TxGraph::new(chunks)
-                                    .map_err(Error::from)
-                                    .context("failed to build VTXO batch-tree graph before batch-tree signing")?,
-                            );
-                        }
-                        let vtxo_batch_tree_graph_ref =
-                            vtxo_batch_tree_graph.as_ref().expect("just populated");
-
-                        // Once we collect an aggregated nonce per transaction in our VTXO
-                        // batch-tree graph, we can sign and submit our partial signatures.
-                        if agg_nonce_pks.len() == vtxo_batch_tree_graph_ref.nb_of_nodes() {
-                            let cosigner_kp = own_cosigner_kps
-                                .iter()
-                                .find(|kp| kp.public_key().x_only_public_key().0 == cosigner_pk)
-                                .ok_or_else(|| {
-                                    Error::ad_hoc("no cosigner keypair to sign for own PK")
-                                })?;
-
-                            let our_nonce_trees = our_nonce_trees.as_mut().ok_or(
-                                Error::ark_server("missing nonce trees during batch protocol"),
-                            )?;
-
-                            let our_nonce_tree =
-                                our_nonce_trees
-                                    .get_mut(cosigner_kp)
-                                    .ok_or(Error::ark_server(
-                                        "missing nonce tree during batch protocol",
-                                    ))?;
-
-                            let unsigned_commitment_tx = unsigned_commitment_tx
-                                .as_ref()
-                                .ok_or_else(|| Error::ad_hoc("missing commitment TX"))?;
-
-                            let batch_expiry = batch_expiry
-                                .ok_or_else(|| Error::ad_hoc("missing batch expiry"))?;
-
-                            let mut partial_sig_tree = PartialSigTree::default();
-                            for (txid, _) in vtxo_batch_tree_graph_ref.as_map() {
-                                let agg_nonce_pk = agg_nonce_pks.get(&txid).ok_or_else(|| {
-                                    Error::ad_hoc(format!(
-                                        "missing aggregated nonce PK for TX {txid}"
-                                    ))
-                                })?;
-
-                                let sigs = sign_batch_tree_tx(
-                                    txid,
-                                    batch_expiry,
-                                    ark_forfeit_pk,
-                                    cosigner_kp,
-                                    *agg_nonce_pk,
-                                    vtxo_batch_tree_graph_ref,
-                                    unsigned_commitment_tx,
-                                    our_nonce_tree,
-                                )
-                                .map_err(Error::from)
-                                .context("failed to sign VTXO batch-tree transactions")?;
-
-                                partial_sig_tree.0.extend(sigs.0);
-                            }
-
-                            network_client
-                                .submit_tree_signatures(
-                                    &e.id,
-                                    cosigner_kp.public_key(),
-                                    partial_sig_tree,
-                                )
-                                .await
-                                .map_err(Error::ark_server)
-                                .context("failed to submit VTXO batch-tree signatures")?;
-                        }
-                    }
-                    StreamEvent::TreeNoncesAggregated(e) => {
-                        tracing::debug!(batch_id = e.id, "Batch combined nonces generated");
-                    }
-                    StreamEvent::BatchFinalization(e) => {
-                        if step != Step::BatchSigningStarted {
-                            continue;
-                        }
-
-                        tracing::debug!(
-                            commitment_txid = %e.commitment_tx.unsigned_tx.compute_txid(),
-                            "Batch finalization started"
-                        );
-
-                        check_finalized_commitment_tx(
-                            unsigned_commitment_tx.as_ref(),
-                            &e.commitment_tx,
-                            &intent,
-                        )?;
-
-                        let signed_forfeit_psbts = if !vtxo_inputs.is_empty() {
-                            let chunks =
-                                connectors_graph_chunks.take().ok_or(Error::ark_server(
-                                    "received batch finalization event without connectors",
-                                ))?;
-
-                            if chunks.is_empty() {
-                                tracing::debug!(batch_id = e.id, "No forfeit transactions");
-
-                                Vec::new()
-                            } else {
-                                let connectors_graph = TxGraph::new(chunks)
-                                    .map_err(Error::from)
-                                    .context(
-                                    "failed to build connectors graph before signing forfeit TXs",
-                                )?;
-
-                                validate_connectors_tx_graph(&connectors_graph, &e.commitment_tx)
-                                    .map_err(Error::from)
-                                    .context("invalid connector tree")?;
-
-                                tracing::debug!(batch_id = e.id, "Batch finalization started");
-
-                                create_and_sign_forfeit_txs(
-                                    |input: &mut psbt::Input, msg: secp256k1::Message| {
-                                        let script = spend_script(input)?;
-                                        let pks = extract_checksig_pubkeys(script);
-                                        let mut res = vec![];
-                                        for pk in pks {
-                                            if let Ok(keypair) = self.keypair_by_pk(&pk) {
-                                                let sig =
-                                                    secp.sign_schnorr_no_aux_rand(&msg, &keypair);
-                                                res.push((sig, keypair.public_key().into()))
-                                            }
-                                        }
-                                        Ok(res)
-                                    },
-                                    vtxo_inputs.as_slice(),
-                                    &connectors_graph.leaves(),
-                                    &server_info.forfeit_address,
-                                    server_info.dust,
-                                )
-                                .map_err(Error::from)?
-                            }
-                        } else {
-                            Vec::new()
-                        };
-
-                        let commitment_psbt = if onchain_inputs.is_empty() {
-                            None
-                        } else {
-                            let mut commitment_psbt = e.commitment_tx;
-
-                            let sign_for_pk_fn = |pk: &XOnlyPublicKey,
-                                                  msg: &secp256k1::Message|
-                             -> Result<
-                                schnorr::Signature,
-                                ark_core::Error,
-                            > {
-                                self.sign_for_pk(pk, msg)
-                                    .map_err(|e| ark_core::Error::ad_hoc(e.to_string()))
-                            };
-
-                            sign_commitment_psbt(
-                                sign_for_pk_fn,
-                                &mut commitment_psbt,
-                                &onchain_inputs,
-                            )
-                            .map_err(Error::from)?;
-
-                            Some(commitment_psbt)
-                        };
-
-                        if !signed_forfeit_psbts.is_empty() || commitment_psbt.is_some() {
-                            network_client
-                                .submit_signed_forfeit_txs(signed_forfeit_psbts, commitment_psbt)
-                                .await?;
-                        }
-
-                        step = step.next();
-                    }
-                    StreamEvent::BatchFinalized(e) => {
-                        if step != Step::Finalized {
-                            continue;
-                        }
-
-                        let commitment_txid = e.commitment_txid;
-
-                        tracing::info!(batch_id = e.id, %commitment_txid, "Batch finalized");
-
-                        return Ok(commitment_txid);
-                    }
-                    StreamEvent::BatchFailed(ref e) => {
-                        if Some(&e.id) == batch_id.as_ref() {
-                            return Err(Error::ark_server(format!(
-                                "batch failed {}: {}",
-                                e.id, e.reason
-                            )));
-                        }
-
-                        tracing::debug!("Unrelated batch failed: {e:?}");
-                    }
-                    StreamEvent::Heartbeat => {}
-                    StreamEvent::StreamStarted(_) => {}
+            tracing::debug!(
+                intent_id,
+                ?onchain_input_outpoints,
+                ?vtxo_input_outpoints,
+                ?outputs,
+                "Registered intent for batch"
+            );
+
+            let (server_forfeit_pk, _) = server_info.forfeit_pk.x_only_public_key();
+
+            let commitment_txid = join_batch(
+                &self.network_client(),
+                &mut events,
+                rng,
+                JoinBatch {
+                    intent_id: &intent_id,
+                    intent: &intent,
+                    cosigner_kps: &own_cosigner_kps,
+                    forfeits: Forfeits::Sign(&vtxo_inputs),
+                    onchain_inputs: &onchain_inputs,
+                    server_forfeit_pk,
+                    server_forfeit_address: &server_info.forfeit_address,
+                    dust: server_info.dust,
                 },
-                Some(Err(e)) => {
-                    tracing::error!("Got error from event stream");
+                |input: &mut psbt::Input, msg: secp256k1::Message| {
+                    self.sign_forfeit_input(input, msg)
+                },
+                |pk: &XOnlyPublicKey, msg: &secp256k1::Message| {
+                    self.sign_for_pk(pk, msg)
+                        .map_err(|e| ark_core::Error::ad_hoc(e.to_string()))
+                },
+            )
+            .await?;
 
-                    return Err(Error::ark_server(e));
-                }
-                None => {
-                    return Err(Error::ark_server("dropped batch event stream"));
-                }
-            }
-        }
-
+            Ok(commitment_txid)
         }
         .await;
 
@@ -2440,26 +1616,50 @@ where
             }
         }
 
-        return outcome;
+        outcome
+    }
 
-        #[derive(Debug, PartialEq, Eq)]
-        enum Step {
-            Start,
-            BatchStarted,
-            BatchSigningStarted,
-            Finalized,
-        }
+    /// The server's batch events for `topics`, each awaited for at most the client's timeout.
+    async fn batch_events(
+        &self,
+        topics: Vec<String>,
+    ) -> Result<impl Stream<Item = Result<StreamEvent, Error>> + Unpin, Error> {
+        let stream = self.network_client().get_event_stream(topics).await?;
+        let timeout = self.inner.timeout;
 
-        impl Step {
-            fn next(&self) -> Step {
-                match self {
-                    Step::Start => Step::BatchStarted,
-                    Step::BatchStarted => Step::BatchSigningStarted,
-                    Step::BatchSigningStarted => Step::Finalized,
-                    Step::Finalized => Step::Finalized, // we can't go further
-                }
+        Ok(Box::pin(futures::stream::unfold(
+            stream,
+            move |mut stream| async move {
+                let event = match timeout_op(timeout, stream.next()).await {
+                    Ok(Some(Ok(event))) => Ok(event),
+                    Ok(Some(Err(e))) => Err(Error::ark_server(e)),
+                    Ok(None) => return None,
+                    Err(e) => Err(Error::ad_hoc(format!(
+                        "timed out waiting for batch event: {e}"
+                    ))),
+                };
+
+                Some((event, stream))
+            },
+        )))
+    }
+
+    /// Sign the VTXO input of a forfeit transaction with every key of ours its leaf names.
+    fn sign_forfeit_input(
+        &self,
+        input: &mut psbt::Input,
+        msg: secp256k1::Message,
+    ) -> Result<Vec<(schnorr::Signature, XOnlyPublicKey)>, ark_core::Error> {
+        let script = spend_script(input)?;
+        let mut sigs = vec![];
+        for pk in extract_checksig_pubkeys(script) {
+            if let Ok(keypair) = self.keypair_by_pk(&pk) {
+                let sig = self.secp().sign_schnorr_no_aux_rand(&msg, &keypair);
+                sigs.push((sig, keypair.x_only_public_key().0))
             }
         }
+
+        Ok(sigs)
     }
 }
 
@@ -2538,58 +1738,4 @@ pub(crate) struct PreparedIntent {
     pub onchain_inputs: Vec<batch::OnChainInput>,
     /// The original VTXO inputs (needed for forfeit signing).
     pub vtxo_inputs: Vec<intent::Input>,
-}
-
-/// Check the VTXO tree the server asks us to sign before we commit to anything: it must be rooted
-/// in the commitment transaction and pay every offchain output of our intent, and the commitment
-/// transaction must pay every onchain output of our intent.
-fn validate_batch(
-    vtxo_tree: &TxGraph,
-    unsigned_commitment_tx: &Psbt,
-    batch_expiry: Option<bitcoin::Sequence>,
-    server_pk: XOnlyPublicKey,
-    intent: &intent::Intent,
-) -> Result<(), Error> {
-    let batch_expiry = batch_expiry.ok_or_else(|| Error::ad_hoc("missing batch expiry"))?;
-
-    validate_vtxo_tx_graph(vtxo_tree, unsigned_commitment_tx, batch_expiry, server_pk)
-        .map_err(Error::from)
-        .context("invalid VTXO tree")?;
-
-    validate_batch_outputs(unsigned_commitment_tx, &vtxo_tree.leaves(), intent)
-        .map_err(Error::from)
-        .context("batch does not pay the outputs of our intent")?;
-
-    Ok(())
-}
-
-/// Check the commitment transaction we are asked to sign forfeits or boarding inputs for.
-///
-/// If we signed the VTXO tree, it must be the commitment transaction whose tree we validated. If we
-/// did not (an intent without offchain outputs skips tree signing), it must pay every onchain
-/// output of our intent; an offchain output cannot be vouched for without a validated tree, so it
-/// is refused.
-fn check_finalized_commitment_tx(
-    validated: Option<&Psbt>,
-    commitment_tx: &Psbt,
-    intent: &intent::Intent,
-) -> Result<(), Error> {
-    let validated = match validated {
-        Some(validated) => validated.unsigned_tx.compute_txid(),
-        None => {
-            return validate_batch_outputs(commitment_tx, &[], intent)
-                .map_err(Error::from)
-                .context("batch does not pay the outputs of our intent");
-        }
-    };
-
-    let txid = commitment_tx.unsigned_tx.compute_txid();
-
-    if validated != txid {
-        return Err(Error::ark_server(format!(
-            "commitment transaction {txid} is not the validated commitment transaction {validated}"
-        )));
-    }
-
-    Ok(())
 }

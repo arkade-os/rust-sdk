@@ -985,6 +985,40 @@ fn subscription_filter_to_model(filter: &SubscriptionFilter) -> models::Subscrip
     }
 }
 
+impl ark_core::batch_join::BatchServer for Client {
+    type Error = Error;
+
+    async fn confirm_registration(&self, intent_id: String) -> Result<(), Error> {
+        Client::confirm_registration(self, intent_id).await
+    }
+
+    async fn submit_tree_nonces(
+        &self,
+        batch_id: &str,
+        cosigner_pk: PublicKey,
+        nonces: NoncePks,
+    ) -> Result<(), Error> {
+        Client::submit_tree_nonces(self, batch_id, cosigner_pk, nonces).await
+    }
+
+    async fn submit_tree_signatures(
+        &self,
+        batch_id: &str,
+        cosigner_pk: PublicKey,
+        signatures: PartialSigTree,
+    ) -> Result<(), Error> {
+        Client::submit_tree_signatures(self, batch_id, cosigner_pk, signatures).await
+    }
+
+    async fn submit_signed_forfeit_txs(
+        &self,
+        signed_forfeit_txs: Vec<Psbt>,
+        signed_commitment_tx: Option<Psbt>,
+    ) -> Result<(), Error> {
+        Client::submit_signed_forfeit_txs(self, signed_forfeit_txs, signed_commitment_tx).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
