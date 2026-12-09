@@ -1,14 +1,15 @@
 //! Arkade extension opcode constants and name lookup.
 //!
 //! Arkade opcodes occupy bytes `0xb3` (repurposed NOP4), `0xbb` and `0xc3`–`0xf8` (with gaps at
-//! `0xd0` and `0xdd`–`0xdf`), which overlap with Bitcoin's `OP_NOP4` and `OP_RETURN_*` opcodes. The table matches
-//! the TypeScript SDK's `ARKADE_OP` (`ts-sdk/src/arkade/opcodes.ts`). When these
+//! `0xd0` and `0xdd`–`0xdf`), which overlap with Bitcoin's `OP_NOP4` and `OP_RETURN_*` opcodes. The
+//! table matches the TypeScript SDK's `ARKADE_OP` (`ts-sdk/src/arkade/opcodes.ts`). When these
 //! bytes appear in an arkade context they carry the extension semantics instead.
 
 use bitcoin::Opcode;
 
 /// Arkade extension opcodes, aliased to the matching `bitcoin` crate opcode
-/// by byte value (arkade repurposes `OP_NOP4`, `OP_RETURN_187` and `OP_RETURN_195..=OP_RETURN_248`).
+/// by byte value (arkade repurposes `OP_NOP4`, `OP_RETURN_187` and
+/// `OP_RETURN_195..=OP_RETURN_248`).
 ///
 /// Use these with [`bitcoin::script::Builder::push_opcode`] to build
 /// arkade-aware scripts.
