@@ -168,6 +168,7 @@ jobs:
           publish_crate ark-grpc
           publish_crate ark-rest
           publish_crate ark-delegator
+          publish_crate ark-executor
 
           # Top-level crates.
           publish_crate ark-client

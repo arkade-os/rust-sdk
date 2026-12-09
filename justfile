@@ -7,9 +7,10 @@ set dotenv-load := true
 regtest_dir := "regtest"
 regtest_env := ".env.regtest"
 # Profiles the e2e suite needs: `emulator` transitively pulls in `base` + `ark`
-# (arkd) plus the arkade-script emulator used by the introspector tests.
+# (arkd) plus the arkade-script emulator used by the introspector tests; `executor`
+# renews DelegatedVtxos for the e2e_executor tests.
 # delegate / solver are not exercised by the `e2e_*` suite.
-regtest_profiles := "emulator"
+regtest_profiles := "emulator,executor"
 
 mod ark-rest
 mod nix
