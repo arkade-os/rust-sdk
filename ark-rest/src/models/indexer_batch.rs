@@ -19,7 +19,7 @@ pub struct IndexerBatch {
     #[serde(rename = "swept", skip_serializing_if = "Option::is_none")]
     pub swept: Option<bool>,
     #[serde(rename = "totalOutputAmount", skip_serializing_if = "Option::is_none")]
-    pub total_output_amount: Option<i32>,
+    pub total_output_amount: Option<String>,
     #[serde(rename = "totalOutputVtxos", skip_serializing_if = "Option::is_none")]
     pub total_output_vtxos: Option<i32>,
 }
