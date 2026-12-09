@@ -62,6 +62,7 @@ pub mod contract;
 pub mod error;
 mod intent_fee;
 pub mod key_provider;
+pub mod renew;
 pub mod vtxo_watcher;
 pub mod wallet;
 

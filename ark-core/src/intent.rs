@@ -210,6 +210,10 @@ impl Intent {
         }
     }
 
+    pub fn message(&self) -> &IntentMessage {
+        &self.message
+    }
+
     pub fn serialize_proof(&self) -> String {
         let base64 = base64::engine::GeneralPurpose::new(
             &base64::alphabet::STANDARD,

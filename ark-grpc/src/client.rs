@@ -1834,6 +1834,18 @@ mod guarded {
     }
 }
 
+impl ark_core::batch_join::IntentServer for Client {
+    type Error = Error;
+
+    async fn register_intent(&self, intent: ark_core::intent::Intent) -> Result<String, Error> {
+        Client::register_intent(self, intent).await
+    }
+
+    async fn delete_intent(&self, intent: ark_core::intent::Intent) -> Result<(), Error> {
+        Client::delete_intent(self, intent).await
+    }
+}
+
 impl ark_core::batch_join::BatchServer for Client {
     type Error = Error;
 

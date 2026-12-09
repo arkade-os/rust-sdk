@@ -18,6 +18,7 @@ pub mod extension;
 pub mod history;
 pub mod intent;
 pub mod introspector;
+pub mod renew;
 pub mod script;
 pub mod send;
 pub mod server;
