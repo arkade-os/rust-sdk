@@ -17,6 +17,7 @@ ark-script = { path = "../ark-script", version = "0.13.0" }
 bech32 = "0.11"
 bitcoin = { version = "0.32.7", features = ["base64", "rand", "serde"] }
 bs58 = "0.5"
+futures-core = { version = "0.3", default-features = false }
 hex = "0.4"
 musig = { package = "secp256k1", version = "0.33", features = ["serde"] }
 rand = "0.8"
@@ -30,3 +31,7 @@ getrandom = { version = "0.2", features = ["wasm-bindgen", "js"] }
 getrandom2 = { package = "getrandom", version = "0.3.1", features = ["wasm_js"] }
 js-sys = "0.3"
 web-sys = { version = "0.3.77", features = ["Window", "Performance"] }
+
+[dev-dependencies]
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+rand = { version = "0.8", features = ["std_rng"] }
