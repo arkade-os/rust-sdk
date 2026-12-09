@@ -27,6 +27,29 @@ def deep_merge(base: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
             base[key] = value
     return base
 
+def repeat_array_query_params(spec: Dict[str, Any]) -> int:
+    """Send array query parameters as repeated keys (`?k=a&k=b`).
+
+    arkd's generated spec declares them `style: simple` (comma-joined), but its gRPC gateway only
+    accepts the repeated form: `scripts=a,b` fails with "invalid script format". `form` with
+    `explode: true` is OpenAPI's default for query parameters and makes the generator emit
+    `multi`. Returns the number of parameters changed.
+    """
+    changed = 0
+    for operations in spec.get('paths', {}).values():
+        for operation in operations.values():
+            if not isinstance(operation, dict):
+                continue
+            for param in operation.get('parameters', []):
+                schema = param.get('schema', {})
+                if param.get('in') == 'query' and (param.get('type') == 'array' or schema.get('type') == 'array'):
+                    if param.get('style') != 'form' or param.get('explode') is not True:
+                        param['style'] = 'form'
+                        param['explode'] = True
+                        changed += 1
+    return changed
+
+
 def merge_openapi_files():
     """Merge the OpenAPI files into one"""
 
@@ -95,9 +118,13 @@ def merge_openapi_files():
             print(f"⚠️  Warning: {file_path} not found, skipping...")
             continue
 
+    changed = repeat_array_query_params(merged)
+    print(f"Array query parameters sent as repeated keys: {changed}")
+
     # Write the merged OpenAPI file
     with open('swagger/merged.openapi.json', 'w') as f:
         json.dump(merged, f, indent=2)
+        f.write('\n')
 
     print("✅ Successfully merged OpenAPI files into swagger/merged.openapi.json")
 

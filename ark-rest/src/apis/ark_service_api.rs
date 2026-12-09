@@ -360,7 +360,7 @@ pub async fn ark_service_get_event_stream(
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
     if let Some(ref param_value) = p_topics {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
