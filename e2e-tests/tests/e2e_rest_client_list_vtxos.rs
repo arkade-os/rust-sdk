@@ -42,27 +42,41 @@ pub async fn rest_client_lists_vtxos_of_several_scripts_and_outpoints() {
         .await
         .unwrap();
     wait_until_balance!(&bob, pre_confirmed: to_bob);
-    let (alice_address, _) = alice.get_offchain_address().await.unwrap();
+    // Alice's change sits at an address she already used; `get_offchain_address` would hand out a
+    // fresh one, so query all of hers.
+    let alice_addresses: Vec<_> = alice
+        .get_offchain_addresses()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
 
     let rest = ark_rest::Client::new("http://localhost:7070".to_string()).unwrap();
     rest.get_info().await.unwrap();
 
     let by_scripts = rest
         .list_vtxos(
-            GetVtxosRequest::new_for_addresses([alice_address, bob_address].into_iter())
-                .spendable_only()
-                .unwrap(),
+            GetVtxosRequest::new_for_addresses(
+                alice_addresses.iter().copied().chain([bob_address]),
+            )
+            .spendable_only()
+            .unwrap(),
         )
         .await
         .unwrap();
     let scripts: BTreeSet<_> = by_scripts.vtxos.iter().map(|v| v.script.clone()).collect();
-    assert_eq!(
-        scripts,
-        BTreeSet::from([
-            alice_address.to_p2tr_script_pubkey(),
-            bob_address.to_p2tr_script_pubkey()
-        ]),
-        "one request returns the VTXOs of both scripts"
+    let alice_scripts: BTreeSet<_> = alice_addresses
+        .iter()
+        .map(|a| a.to_p2tr_script_pubkey())
+        .collect();
+    assert!(
+        scripts.contains(&bob_address.to_p2tr_script_pubkey()),
+        "one request returns Bob's VTXO"
+    );
+    assert!(
+        scripts.iter().any(|s| alice_scripts.contains(s)),
+        "the same request returns Alice's change"
     );
 
     let outpoints: Vec<_> = by_scripts.vtxos.iter().map(|v| v.outpoint).collect();
