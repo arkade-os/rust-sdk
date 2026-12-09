@@ -434,10 +434,16 @@ impl TryFrom<IndexerVtxo> for ark_core::server::VirtualTxOutPoint {
                         }
                     };
 
-                    Some(Ok(ark_core::server::Asset {
-                        asset_id,
-                        amount: amount as u64,
-                    }))
+                    let amount = match amount.parse::<u64>() {
+                        Ok(amount) => amount,
+                        Err(e) => {
+                            return Some(Err(ConversionError(format!(
+                                "Invalid asset amount: {e}"
+                            ))));
+                        }
+                    };
+
+                    Some(Ok(ark_core::server::Asset { asset_id, amount }))
                 }
                 _ => None,
             })
@@ -668,5 +674,76 @@ mod tests {
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("cutoff_date"), "unexpected: {msg}");
+    }
+
+    // ── 64-bit integers arrive as JSON strings ───────────────────────────────
+
+    const TXID: &str = "4f3b5c5e2b6f0e6a1d8c9b7a6f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c";
+
+    #[test]
+    fn indexer_vtxo_asset_amount_above_i32_max() {
+        // arkd v0.9.27 serializes uint64 fields as strings, e.g. 100 billion asset units.
+        let json = format!(
+            r#"{{
+                "outpoint": {{ "txid": "{TXID}", "vout": 0 }},
+                "createdAt": "1796727712",
+                "expiresAt": "1796813730",
+                "amount": "330",
+                "script": "51200000000000000000000000000000000000000000000000000000000000000000",
+                "isPreconfirmed": true,
+                "isSwept": false,
+                "isUnrolled": false,
+                "isSpent": false,
+                "commitmentTxids": ["{TXID}"],
+                "assets": [{{ "assetId": "{TXID}0000", "amount": "100000000000" }}]
+            }}"#
+        );
+        let vtxo: crate::models::IndexerVtxo = serde_json::from_str(&json).expect("deserializes");
+        let outpoint = ark_core::server::VirtualTxOutPoint::try_from(vtxo).expect("converts");
+        assert_eq!(outpoint.assets.len(), 1);
+        assert_eq!(outpoint.assets[0].amount, 100_000_000_000);
+        assert_eq!(
+            outpoint.assets[0].asset_id.to_string(),
+            format!("{TXID}0000")
+        );
+    }
+
+    #[test]
+    fn indexer_vtxo_invalid_asset_amount_returns_error() {
+        let vtxo = crate::models::IndexerVtxo {
+            outpoint: Some(crate::models::IndexerOutpoint {
+                txid: Some(TXID.to_string()),
+                vout: Some(0),
+            }),
+            created_at: Some("1".to_string()),
+            expires_at: Some("2".to_string()),
+            amount: Some("330".to_string()),
+            script: Some("51".to_string()),
+            assets: Some(vec![crate::models::IndexerAsset {
+                amount: Some("-1".to_string()),
+                asset_id: Some(format!("{TXID}0000")),
+            }]),
+            ..Default::default()
+        };
+        let msg = ark_core::server::VirtualTxOutPoint::try_from(vtxo)
+            .expect_err("negative amount")
+            .to_string();
+        assert!(msg.contains("Invalid asset amount"), "unexpected: {msg}");
+    }
+
+    #[test]
+    fn get_commitment_tx_response_deserializes() {
+        // Captured from arkd v0.9.27 (GET /v1/indexer/commitmentTx/{txid}).
+        let json = r#"{"startedAt":"1796727712","endedAt":"1796727714","batches":{"0":{"totalOutputAmount":"19800","totalOutputVtxos":1,"expiresAt":"1796813730","swept":false}},"totalInputAmount":"20000","totalInputVtxos":1,"totalOutputAmount":"19800","totalOutputVtxos":1}"#;
+        let response: crate::models::GetCommitmentTxResponse =
+            serde_json::from_str(json).expect("deserializes");
+        assert_eq!(response.total_input_amount.as_deref(), Some("20000"));
+        assert_eq!(response.total_output_amount.as_deref(), Some("19800"));
+        let batch = response
+            .batches
+            .as_ref()
+            .and_then(|b| b.get("0"))
+            .expect("batch 0");
+        assert_eq!(batch.total_output_amount.as_deref(), Some("19800"));
     }
 }

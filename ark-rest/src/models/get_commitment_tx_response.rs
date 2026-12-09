@@ -21,11 +21,11 @@ pub struct GetCommitmentTxResponse {
     #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(rename = "totalInputAmount", skip_serializing_if = "Option::is_none")]
-    pub total_input_amount: Option<i32>,
+    pub total_input_amount: Option<String>,
     #[serde(rename = "totalInputVtxos", skip_serializing_if = "Option::is_none")]
     pub total_input_vtxos: Option<i32>,
     #[serde(rename = "totalOutputAmount", skip_serializing_if = "Option::is_none")]
-    pub total_output_amount: Option<i32>,
+    pub total_output_amount: Option<String>,
     #[serde(rename = "totalOutputVtxos", skip_serializing_if = "Option::is_none")]
     pub total_output_vtxos: Option<i32>,
 }
