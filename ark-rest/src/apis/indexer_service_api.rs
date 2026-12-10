@@ -441,7 +441,7 @@ pub async fn indexer_service_get_subscription(
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
     if let Some(ref param_value) = p_filter_period_expressions {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
@@ -460,7 +460,7 @@ pub async fn indexer_service_get_subscription(
         };
     }
     if let Some(ref param_value) = p_filter_period_scripts_period_add {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
@@ -479,7 +479,7 @@ pub async fn indexer_service_get_subscription(
         };
     }
     if let Some(ref param_value) = p_filter_period_scripts_period_remove {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
@@ -554,7 +554,7 @@ pub async fn indexer_service_get_subscription2(
         req_builder = req_builder.query(&[("subscriptionId", &param_value.to_string())]);
     }
     if let Some(ref param_value) = p_filter_period_expressions {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
@@ -573,7 +573,7 @@ pub async fn indexer_service_get_subscription2(
         };
     }
     if let Some(ref param_value) = p_filter_period_scripts_period_add {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
@@ -592,7 +592,7 @@ pub async fn indexer_service_get_subscription2(
         };
     }
     if let Some(ref param_value) = p_filter_period_scripts_period_remove {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
@@ -961,7 +961,7 @@ pub async fn indexer_service_get_vtxos(
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
     if let Some(ref param_value) = p_scripts {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()
@@ -980,7 +980,7 @@ pub async fn indexer_service_get_vtxos(
         };
     }
     if let Some(ref param_value) = p_outpoints {
-        req_builder = match "csv" {
+        req_builder = match "multi" {
             "multi" => req_builder.query(
                 &param_value
                     .into_iter()

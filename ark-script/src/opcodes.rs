@@ -1,13 +1,15 @@
 //! Arkade extension opcode constants and name lookup.
 //!
-//! Arkade opcodes occupy byte values `0xb3` (repurposed NOP4) and `0xc4..=0xf5`,
-//! which overlap with Bitcoin's `OP_NOP4` and `OP_RETURN_*` opcodes. When these
+//! Arkade opcodes occupy bytes `0xb3` (repurposed NOP4), `0xbb` and `0xc3`–`0xf8` (with gaps at
+//! `0xd0` and `0xdd`–`0xdf`), which overlap with Bitcoin's `OP_NOP4` and `OP_RETURN_*` opcodes. The
+//! table matches the TypeScript SDK's `ARKADE_OP` (`ts-sdk/src/arkade/opcodes.ts`). When these
 //! bytes appear in an arkade context they carry the extension semantics instead.
 
 use bitcoin::Opcode;
 
 /// Arkade extension opcodes, aliased to the matching `bitcoin` crate opcode
-/// by byte value (arkade repurposes `OP_NOP4` and `OP_RETURN_196..=OP_RETURN_245`).
+/// by byte value (arkade repurposes `OP_NOP4`, `OP_RETURN_187` and
+/// `OP_RETURN_195..=OP_RETURN_248`).
 ///
 /// Use these with [`bitcoin::script::Builder::push_opcode`] to build
 /// arkade-aware scripts.
@@ -75,6 +77,32 @@ pub mod op {
     // Transaction ID (0xf3).
     pub const TXID: Opcode = OP_RETURN_243;
 
+    // State (0xbb).
+    pub const PUT: Opcode = OP_RETURN_187;
+
+    // Digest (0xc3).
+    pub const DIGEST: Opcode = OP_RETURN_195;
+
+    // Byte reversal and modular exponentiation (0xd9..=0xda).
+    pub const REVERSEBYTES: Opcode = OP_RETURN_217;
+    pub const MODEXP: Opcode = OP_RETURN_218;
+
+    // VTXO expiry and clock (0xdb..=0xdc).
+    pub const PUSHEXPIRY: Opcode = OP_RETURN_219;
+    pub const CHECKTIME: Opcode = OP_RETURN_220;
+
+    // EC operations (0xe0..=0xe2).
+    pub const ECADD: Opcode = OP_RETURN_224;
+    pub const ECMUL: Opcode = OP_RETURN_225;
+    pub const ECPAIRING: Opcode = OP_RETURN_226;
+
+    // Signature hash (0xf6).
+    pub const SIGHASH: Opcode = OP_RETURN_246;
+
+    // Continuation and intent introspection (0xf7..=0xf8).
+    pub const TUNNEL: Opcode = OP_RETURN_247;
+    pub const INSPECTINTENTMESSAGE: Opcode = OP_RETURN_248;
+
     // Packet introspection (0xf4..=0xf5).
     pub const INSPECTPACKET: Opcode = OP_RETURN_244;
     pub const INSPECTINPUTPACKET: Opcode = OP_RETURN_245;
@@ -87,6 +115,8 @@ pub mod op {
 /// arkade contexts.
 const ARKADE_NAMES: &[(u8, &str)] = &[
     (0xb3, "MERKLEBRANCHVERIFY"),
+    (0xbb, "PUT"),
+    (0xc3, "DIGEST"),
     (0xc4, "SHA256INITIALIZE"),
     (0xc5, "SHA256UPDATE"),
     (0xc6, "SHA256FINALIZE"),
@@ -107,6 +137,13 @@ const ARKADE_NAMES: &[(u8, &str)] = &[
     (0xd6, "TXWEIGHT"),
     (0xd7, "NUM2BIN"),
     (0xd8, "BIN2NUM"),
+    (0xd9, "REVERSEBYTES"),
+    (0xda, "MODEXP"),
+    (0xdb, "PUSHEXPIRY"),
+    (0xdc, "CHECKTIME"),
+    (0xe0, "ECADD"),
+    (0xe1, "ECMUL"),
+    (0xe2, "ECPAIRING"),
     (0xe3, "ECMULSCALARVERIFY"),
     (0xe4, "TWEAKVERIFY"),
     (0xe5, "INSPECTNUMASSETGROUPS"),
@@ -126,13 +163,17 @@ const ARKADE_NAMES: &[(u8, &str)] = &[
     (0xf3, "TXID"),
     (0xf4, "INSPECTPACKET"),
     (0xf5, "INSPECTINPUTPACKET"),
+    (0xf6, "SIGHASH"),
+    (0xf7, "TUNNEL"),
+    (0xf8, "INSPECTINTENTMESSAGE"),
 ];
 
 /// All arkade extension opcode byte values.
 pub const ARKADE_OPCODES: &[u8] = &[
-    0xb3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd1, 0xd2, 0xd3,
-    0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed,
-    0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5,
+    0xb3, 0xbb, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd1,
+    0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4,
+    0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4,
+    0xf5, 0xf6, 0xf7, 0xf8,
 ];
 
 /// Returns the opcode name (with `OP_` prefix) for the given byte, preferring
@@ -165,6 +206,10 @@ pub fn opcode_from_name(name: &str) -> Option<u8> {
         return None;
     }
 
+    // The TypeScript SDK also names 0xb3 `MERKLEBRANCHROOT`.
+    if stripped == "MERKLEBRANCHROOT" {
+        return Some(0xb3);
+    }
     if let Some((byte, _)) = ARKADE_NAMES.iter().find(|(_, n)| *n == stripped) {
         return Some(*byte);
     }
@@ -196,6 +241,9 @@ fn bitcoin_opcode_byte(stripped: &str) -> Option<u8> {
         "0" | "FALSE" => return Some(0x00),
         "TRUE" => return Some(0x51),
         "1NEGATE" => return Some(0x4f),
+        // The Display impl prints the short names `OP_CLTV` and `OP_CSV`.
+        "CHECKLOCKTIMEVERIFY" => return Some(0xb1),
+        "CHECKSEQUENCEVERIFY" => return Some(0xb2),
         _ => {}
     }
 
@@ -238,6 +286,108 @@ mod tests {
         assert_eq!(op::TXID.to_u8(), 0xf3);
         assert_eq!(op::INSPECTPACKET.to_u8(), 0xf4);
         assert_eq!(op::INSPECTINPUTPACKET.to_u8(), 0xf5);
+    }
+
+    /// The TypeScript SDK's `ARKADE_OP` table (ts-sdk `src/arkade/opcodes.ts`), byte for byte,
+    /// without its alias `MERKLEBRANCHROOT` (0xb3, named `MERKLEBRANCHVERIFY` here; the alias
+    /// resolves through `opcode_from_name`).
+    const TS_SDK_ARKADE_OP: &[(&str, u8)] = &[
+        ("MERKLEBRANCHVERIFY", 0xb3),
+        ("PUT", 0xbb),
+        ("DIGEST", 0xc3),
+        ("SHA256INITIALIZE", 0xc4),
+        ("SHA256UPDATE", 0xc5),
+        ("SHA256FINALIZE", 0xc6),
+        ("INSPECTINPUTOUTPOINT", 0xc7),
+        ("INSPECTINPUTARKADESCRIPTHASH", 0xc8),
+        ("INSPECTINPUTVALUE", 0xc9),
+        ("INSPECTINPUTSCRIPTPUBKEY", 0xca),
+        ("INSPECTINPUTSEQUENCE", 0xcb),
+        ("CHECKSIGFROMSTACK", 0xcc),
+        ("PUSHCURRENTINPUTINDEX", 0xcd),
+        ("INSPECTINPUTARKADEWITNESSHASH", 0xce),
+        ("INSPECTOUTPUTVALUE", 0xcf),
+        ("INSPECTOUTPUTSCRIPTPUBKEY", 0xd1),
+        ("INSPECTVERSION", 0xd2),
+        ("INSPECTLOCKTIME", 0xd3),
+        ("INSPECTNUMINPUTS", 0xd4),
+        ("INSPECTNUMOUTPUTS", 0xd5),
+        ("TXWEIGHT", 0xd6),
+        ("NUM2BIN", 0xd7),
+        ("BIN2NUM", 0xd8),
+        ("REVERSEBYTES", 0xd9),
+        ("MODEXP", 0xda),
+        ("PUSHEXPIRY", 0xdb),
+        ("CHECKTIME", 0xdc),
+        ("ECADD", 0xe0),
+        ("ECMUL", 0xe1),
+        ("ECPAIRING", 0xe2),
+        ("ECMULSCALARVERIFY", 0xe3),
+        ("TWEAKVERIFY", 0xe4),
+        ("INSPECTNUMASSETGROUPS", 0xe5),
+        ("INSPECTASSETGROUPASSETID", 0xe6),
+        ("INSPECTASSETGROUPCTRL", 0xe7),
+        ("FINDASSETGROUPBYASSETID", 0xe8),
+        ("INSPECTASSETGROUPMETADATAHASH", 0xe9),
+        ("INSPECTASSETGROUPNUM", 0xea),
+        ("INSPECTASSETGROUP", 0xeb),
+        ("INSPECTASSETGROUPSUM", 0xec),
+        ("INSPECTOUTASSETCOUNT", 0xed),
+        ("INSPECTOUTASSETAT", 0xee),
+        ("INSPECTOUTASSETLOOKUP", 0xef),
+        ("INSPECTINASSETCOUNT", 0xf0),
+        ("INSPECTINASSETAT", 0xf1),
+        ("INSPECTINASSETLOOKUP", 0xf2),
+        ("TXID", 0xf3),
+        ("INSPECTPACKET", 0xf4),
+        ("INSPECTINPUTPACKET", 0xf5),
+        ("SIGHASH", 0xf6),
+        ("TUNNEL", 0xf7),
+        ("INSPECTINTENTMESSAGE", 0xf8),
+    ];
+
+    #[test]
+    fn matches_the_typescript_sdk() {
+        assert_eq!(
+            ARKADE_NAMES,
+            TS_SDK_ARKADE_OP
+                .iter()
+                .map(|&(n, b)| (b, n))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ARKADE_OPCODES,
+            TS_SDK_ARKADE_OP.iter().map(|&(_, b)| b).collect::<Vec<_>>()
+        );
+        for &(name, byte) in TS_SDK_ARKADE_OP {
+            assert_eq!(
+                opcode_from_name(&format!("OP_{name}")),
+                Some(byte),
+                "{name}"
+            );
+            assert_eq!(opcode_name(byte), Some(format!("OP_{name}")), "{byte:#x}");
+        }
+        assert_eq!(opcode_from_name("OP_MERKLEBRANCHROOT"), Some(0xb3));
+    }
+
+    #[test]
+    fn new_opcode_constants() {
+        assert_eq!(op::PUT.to_u8(), 0xbb);
+        assert_eq!(op::DIGEST.to_u8(), 0xc3);
+        assert_eq!(op::PUSHEXPIRY.to_u8(), 0xdb);
+        assert_eq!(op::CHECKTIME.to_u8(), 0xdc);
+        assert_eq!(op::ECPAIRING.to_u8(), 0xe2);
+        assert_eq!(op::SIGHASH.to_u8(), 0xf6);
+        assert_eq!(op::TUNNEL.to_u8(), 0xf7);
+        assert_eq!(op::INSPECTINTENTMESSAGE.to_u8(), 0xf8);
+    }
+
+    #[test]
+    fn long_timelock_names() {
+        assert_eq!(opcode_from_name("OP_CHECKLOCKTIMEVERIFY"), Some(0xb1));
+        assert_eq!(opcode_from_name("OP_CHECKSEQUENCEVERIFY"), Some(0xb2));
+        assert_eq!(opcode_from_name("OP_CLTV"), Some(0xb1));
+        assert_eq!(opcode_from_name("OP_CSV"), Some(0xb2));
     }
 
     #[test]
