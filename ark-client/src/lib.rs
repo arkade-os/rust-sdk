@@ -2135,12 +2135,21 @@ where
         &self.inner.blockchain
     }
 
-    /// Use the P2A output of a transaction to bump its transaction fee with a child transaction.
-    pub async fn bump_tx(&self, parent: &Transaction) -> Result<Transaction, Error> {
+    /// The provider's fee rate, in sat/vB, bounded by [`clamp_provider_fee_rate`].
+    ///
+    /// Take the provider's fee rate through this method only, so that no caller can skip the
+    /// bounds.
+    async fn provider_fee_rate(&self) -> Result<f64, Error> {
         let fee_rate = timeout_op(self.inner.timeout, self.blockchain().get_fee_rate())
             .await
             .context("Failed to retrieve fee rate")??;
-        let fee_rate = clamp_provider_fee_rate(fee_rate)?;
+
+        clamp_provider_fee_rate(fee_rate)
+    }
+
+    /// Use the P2A output of a transaction to bump its transaction fee with a child transaction.
+    pub async fn bump_tx(&self, parent: &Transaction) -> Result<Transaction, Error> {
+        let fee_rate = self.provider_fee_rate().await?;
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 
