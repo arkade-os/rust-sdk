@@ -19,13 +19,13 @@ pub mod introspector;
 pub mod script;
 pub mod send;
 pub mod server;
+pub mod tree_tx_output_script;
 pub mod unilateral_exit;
 pub mod vhtlc;
 pub mod vtxo;
 
 mod ark_address;
 mod error;
-mod tree_tx_output_script;
 mod tx_graph;
 mod vtxo_list;
 
@@ -37,6 +37,7 @@ pub use error::ErrorContext;
 pub use script::extract_sequence_from_csv_sig_script;
 pub use server::Asset;
 pub use server::AssetInfo;
+pub use tree_tx_output_script::TreeTxOutputScript;
 pub use tx_graph::TxGraph;
 pub use tx_graph::TxGraphChunk;
 pub use unilateral_exit::build_anchor_tx;
