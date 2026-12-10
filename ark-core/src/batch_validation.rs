@@ -257,6 +257,16 @@ fn validate_asset_allocations(
                                  carries no asset packet"
                             ))
                         })?;
+                    // One group per asset: with two, a check of the first would say nothing
+                    // about what the second assigns.
+                    let mut seen = HashSet::new();
+                    for id in groups.iter().filter_map(|g| g.asset_id) {
+                        if !seen.insert(id) {
+                            return Err(Error::ad_hoc(format!(
+                                "VTXO tree leaf asset packet lists asset {id} twice"
+                            )));
+                        }
+                    }
                     entry.insert(groups)
                 }
             };
@@ -270,6 +280,10 @@ fn validate_asset_allocations(
                     ))
                 })?;
 
+            // arkd builds each leaf packet from a single intent, replacing every group's inputs
+            // with one input naming that intent's proof txid. Any input naming another intent (or
+            // none at all) means the asset was not carried over from ours. The input's index
+            // points at the leaf's own input, so only the txid tells us where the asset came from.
             let from_intent = !leaf_group.inputs.is_empty()
                 && leaf_group.inputs.iter().all(|input| {
                     matches!(input, DecodedAssetInput::Intent { txid, .. } if *txid == intent_txid)
@@ -911,6 +925,12 @@ mod tests {
     /// The asset packet arkd writes in a leaf: [`asset_id`] taken from the intent `from`, with
     /// `outputs` as (output index, amount).
     fn leaf_packet(from: Txid, outputs: &[(u16, u64)]) -> TxOut {
+        leaf_packet_of(&[leaf_group(Some(from), outputs)])
+    }
+
+    /// One encoded leaf group for [`asset_id`]: taken from the intent `from` (no inputs at all if
+    /// `None`), with `outputs` as (output index, amount).
+    fn leaf_group(from: Option<Txid>, outputs: &[(u16, u64)]) -> Vec<u8> {
         use crate::extension::encode_uvarint;
         use bitcoin::hashes::Hash;
 
@@ -921,17 +941,31 @@ mod tests {
         };
 
         let asset_id = asset_id();
-        let mut payload = vec![0x01, 0x01];
-        payload.extend_from_slice(&reversed(asset_id.txid));
-        payload.extend_from_slice(&asset_id.group_index.to_le_bytes());
-        payload.extend_from_slice(&[0x01, 0x02]);
-        payload.extend_from_slice(&reversed(from));
-        payload.extend_from_slice(&[0x00, 0x00, 0x00]);
-        encode_uvarint(&mut payload, outputs.len() as u64);
+        let mut group = vec![0x01];
+        group.extend_from_slice(&reversed(asset_id.txid));
+        group.extend_from_slice(&asset_id.group_index.to_le_bytes());
+        match from {
+            Some(from) => {
+                group.extend_from_slice(&[0x01, 0x02]);
+                group.extend_from_slice(&reversed(from));
+                group.extend_from_slice(&[0x00, 0x00, 0x00]);
+            }
+            None => group.push(0x00),
+        }
+        encode_uvarint(&mut group, outputs.len() as u64);
         for (vout, amount) in outputs {
-            payload.push(0x01);
-            payload.extend_from_slice(&vout.to_le_bytes());
-            encode_uvarint(&mut payload, *amount);
+            group.push(0x01);
+            group.extend_from_slice(&vout.to_le_bytes());
+            encode_uvarint(&mut group, *amount);
+        }
+
+        group
+    }
+
+    fn leaf_packet_of(groups: &[Vec<u8>]) -> TxOut {
+        let mut payload = vec![groups.len() as u8];
+        for group in groups {
+            payload.extend_from_slice(group);
         }
 
         crate::extension::packet_txout(0x00, &payload)
@@ -1023,6 +1057,74 @@ mod tests {
         let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
 
         assert!(error.contains("not taken from our intent"), "{error}");
+    }
+
+    #[test]
+    fn rejects_intent_issuing_a_new_asset() {
+        use crate::asset::packet::AssetGroup;
+        use crate::asset::packet::AssetOutput;
+        use crate::asset::packet::Packet;
+
+        let issuance = Packet {
+            groups: vec![AssetGroup {
+                asset_id: None,
+                control_asset: None,
+                metadata: None,
+                inputs: vec![],
+                outputs: vec![AssetOutput {
+                    output_index: 0,
+                    amount: 500,
+                }],
+            }],
+        }
+        .to_txout();
+        let intent = intent(vec![txout(1_000, vtxo_script(1)), issuance], vec![]);
+        let from = intent.proof.unsigned_tx.compute_txid();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            leaf_packet(from, &[(0, 500)]),
+            anchor(),
+        ]);
+
+        let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
+
+        assert!(error.contains("issues a new asset"), "{error}");
+    }
+
+    #[test]
+    fn rejects_leaf_asset_group_without_inputs() {
+        let intent = asset_intent();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            leaf_packet_of(&[leaf_group(None, &[(0, 500)])]),
+            anchor(),
+        ]);
+
+        let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
+
+        assert!(error.contains("not taken from our intent"), "{error}");
+    }
+
+    #[test]
+    fn rejects_leaf_listing_the_asset_twice() {
+        let intent = asset_intent();
+        let from = intent.proof.unsigned_tx.compute_txid();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            txout(330, vtxo_script(9)),
+            leaf_packet_of(&[
+                leaf_group(Some(from), &[(0, 500)]),
+                leaf_group(Some(from), &[(1, 500)]),
+            ]),
+            anchor(),
+        ]);
+
+        let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
+
+        assert!(error.contains("lists asset"), "{error}");
     }
 
     #[test]
