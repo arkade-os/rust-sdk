@@ -1,3 +1,4 @@
+#![allow(deprecated)] // exercises the legacy delegator flow
 #![allow(clippy::unwrap_used)]
 
 use ark_core::asset::ControlAssetConfig;

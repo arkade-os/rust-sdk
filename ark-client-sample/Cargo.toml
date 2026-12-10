@@ -23,6 +23,7 @@ ark-bdk-wallet = { path = "../ark-bdk-wallet" }
 ark-client = { path = "../ark-client", features = ["default", "test-utils"] }
 ark-core = { path = "../ark-core" }
 ark-delegator = { path = "../ark-delegator" }
+ark-executor = { path = "../ark-executor" }
 ark-grpc = { path = "../ark-grpc", features = ["test-utils"] }
 async-trait = "0.1"
 bip39 = "2"

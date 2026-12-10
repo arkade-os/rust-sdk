@@ -14,6 +14,7 @@ use crate::Error;
 use crate::GetVtxosRequestFilter;
 use ark_core::batch;
 use ark_core::batch::create_asset_preservation_packet;
+#[allow(deprecated)]
 use ark_core::batch::Delegate;
 use ark_core::batch_join::join_batch;
 use ark_core::batch_join::no_boarding_inputs;
@@ -307,8 +308,36 @@ where
     where
         R: Rng + CryptoRng + Clone,
     {
-        // Get off-chain address and send all funds to this address, no change output.
-        let (to_address, _) = self.get_offchain_address_with_server_info(server_info)?;
+        self.settle_vtxos_to_with_server_info(
+            rng,
+            server_info,
+            vtxo_outpoints,
+            boarding_outpoints,
+            uneconomic_inputs,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::settle_vtxos_with_server_info`] into `to_address`, one of the wallet's own
+    /// addresses, or a new offchain address of the wallet if `None`.
+    pub(crate) async fn settle_vtxos_to_with_server_info<R>(
+        &self,
+        rng: &mut R,
+        server_info: &server::Info,
+        vtxo_outpoints: &[OutPoint],
+        boarding_outpoints: &[OutPoint],
+        uneconomic_inputs: UneconomicInputs,
+        to_address: Option<ArkAddress>,
+    ) -> Result<Option<Txid>, Error>
+    where
+        R: Rng + CryptoRng + Clone,
+    {
+        // Send all funds to this address, no change output.
+        let to_address = match to_address {
+            Some(to_address) => to_address,
+            None => self.get_offchain_address_with_server_info(server_info)?.0,
+        };
 
         let mut inputs = self
             .fetch_priced_commitment_transaction_inputs_for(
@@ -716,6 +745,12 @@ where
     /// # Returns
     ///
     /// A [`Delegate`] struct containing all the pre-signed data needed for settlement.
+    #[deprecated(
+        since = "0.14.0",
+        note = "the delegator flow needs the owner to pre-sign every renewal; register with an \
+                Arkade Executor instead (`Client::register_executor_renewal`)"
+    )]
+    #[allow(deprecated)]
     pub async fn generate_delegate(
         &self,
         delegate_cosigner_pk: PublicKey,
@@ -762,6 +797,12 @@ where
     }
 
     /// Sign a set of delegate PSBTs, including the intent PSBT and the forfeit PSBTs.
+    #[deprecated(
+        since = "0.14.0",
+        note = "the delegator flow needs the owner to pre-sign every renewal; register with an \
+                Arkade Executor instead (`Client::register_executor_renewal`)"
+    )]
+    #[allow(deprecated)]
     pub fn sign_delegate_psbts(
         &self,
         intent_psbt: &mut Psbt,
@@ -803,6 +844,12 @@ where
     /// # Returns
     ///
     /// The commitment transaction ID if successful.
+    #[deprecated(
+        since = "0.14.0",
+        note = "the delegator flow needs the owner to pre-sign every renewal; register with an \
+                Arkade Executor instead (`Client::register_executor_renewal`)"
+    )]
+    #[allow(deprecated)]
     pub async fn settle_delegate<R>(
         &self,
         rng: &mut R,
@@ -1321,13 +1368,14 @@ where
                 Ok((sig, owner_pk))
             };
 
-        let intent = intent::make_intent(
+        let mut intent = intent::make_intent(
             sign_for_vtxo_fn,
             sign_for_onchain_fn,
             inputs,
             outputs,
             message,
         )?;
+        self.reveal_arkade_tweaks_in_intent(&mut intent)?;
 
         Ok(intent)
     }

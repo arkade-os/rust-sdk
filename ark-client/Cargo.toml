@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 ark-core = { path = "../ark-core", version = "0.13.0" }
 ark-delegator = { path = "../ark-delegator", version = "0.13.0" }
+ark-executor = { path = "../ark-executor", version = "0.13.0" }
 ark-fees = { path = "../ark-fees", version = "0.13.0" }
 ark-introspector-client = { path = "../ark-introspector-client", version = "0.13.0" }
 base64 = "0.22.1"

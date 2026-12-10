@@ -60,6 +60,7 @@ use std::time::Instant;
 
 pub mod contract;
 pub mod error;
+pub mod executor;
 mod intent_fee;
 pub mod key_provider;
 pub mod renew;
@@ -835,6 +836,14 @@ fn contract_info_from_stored(
                 .map_err(|e| {
                     Error::ad_hoc(format!("failed to decode delegate vtxo contract: {e}"))
                 })?;
+            (
+                Some(data.vtxo(&ctx)?.to_ark_address().to_string()),
+                Some(ContractAddressKind::Ark),
+                Some(data.server),
+            )
+        }
+        _ if executor::is_executor_renewal(&contract) => {
+            let data = executor::decode(&contract)?;
             (
                 Some(data.vtxo(&ctx)?.to_ark_address().to_string()),
                 Some(ContractAddressKind::Ark),

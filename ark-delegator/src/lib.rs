@@ -3,6 +3,9 @@
 //! A delegator is a third-party service that automatically renews VTXOs before they expire,
 //! allowing wallets to stay offline without losing funds.
 //!
+//! **Deprecated**: the delegator needs the owner to pre-sign every renewal. Use an Arkade Executor
+//! instead (`ark-executor`), which renews `DelegatedVtxo`s without the owner's key.
+//!
 //! This crate implements the client side of the delegator REST protocol:
 //! - `GET /v1/delegator/info` — fetch the delegator's public key, fee, and address
 //! - `POST /v1/delegate` — submit signed intent and forfeit PSBTs for delegation
@@ -71,6 +74,11 @@ struct DelegateRequestBody {
 }
 
 /// REST client for an Ark delegator service.
+#[deprecated(
+    since = "0.14.0",
+    note = "the delegator needs the owner to pre-sign every renewal; use an Arkade Executor \
+            (`ark-executor`), which renews without the owner's key"
+)]
 #[derive(Debug, Clone)]
 pub struct DelegatorClient {
     url: String,
@@ -79,6 +87,7 @@ pub struct DelegatorClient {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[allow(deprecated)]
 impl DelegatorClient {
     pub fn new(url: String) -> Self {
         Self {

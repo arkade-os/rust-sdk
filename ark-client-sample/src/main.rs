@@ -23,6 +23,7 @@ use ark_core::server::SubscriptionResponse;
 use ark_core::ArkAddress;
 use ark_core::ArkNote;
 use ark_core::ExplorerUtxo;
+#[allow(deprecated)]
 use ark_delegator::DelegatorClient;
 use ark_grpc::test_utils as grpc_test_utils;
 use bitcoin::address::NetworkUnchecked;
@@ -107,7 +108,14 @@ enum Commands {
         /// The Ark address to subscribe to.
         address: ArkAddressCli,
     },
-    /// Run the delegated VTXO watcher in the foreground.
+    /// Register a renewal with an Arkade Executor, print its address, and run the VTXO watcher in
+    /// the foreground. Coins sent to the address are renewed by the executor.
+    WatchExecutor {
+        /// Executor API base URL (e.g. http://localhost:7280).
+        #[arg(long)]
+        executor_url: String,
+    },
+    /// Run the delegated VTXO watcher in the foreground. Deprecated: use `watch-executor`.
     WatchDelegated {
         /// Delegator API base URL (e.g. https://delegator.example.com).
         #[arg(long)]
@@ -722,6 +730,29 @@ async fn run_command(
 
             println!("Subscription stream ended");
         }
+        Commands::WatchExecutor { executor_url } => {
+            let executor = Arc::new(ark_executor::ExecutorClient::new(executor_url.clone()));
+            let renewal = client
+                .register_executor_renewal(&executor, Default::default())
+                .await
+                .map_err(|e| anyhow!(e))?;
+            tracing::info!(
+                address = %renewal.address,
+                renewal_window = renewal.contract.renewal_window,
+                max_fee = %renewal.contract.max_fee,
+                "Registered executor renewal: coins sent to this address are renewed by the executor"
+            );
+
+            let watcher_config = ark_client::vtxo_watcher::VtxoWatcherConfig::default();
+            let _watcher = client.start_vtxo_watcher_with_executor(executor, watcher_config);
+            tracing::info!(
+                "Watcher running. Keep this process open and run other commands in parallel."
+            );
+
+            futures::future::pending::<()>().await;
+            unreachable!("pending future never resolves");
+        }
+        #[allow(deprecated)]
         Commands::WatchDelegated { delegator_url } => {
             let delegator = Arc::new(DelegatorClient::new(delegator_url.clone()));
             let info = delegator.info().await.map_err(|e| anyhow!(e))?;

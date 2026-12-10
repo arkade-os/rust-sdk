@@ -766,6 +766,7 @@ impl ContractManager {
     pub fn register_builtins(&mut self) -> Result<(), Error> {
         self.register::<DefaultVtxoContract>()?;
         self.register::<DelegateVtxoContract>()?;
+        self.register::<crate::executor::ExecutorRenewalContract>()?;
         self.register::<BoardingContract>()?;
         self.register::<VhtlcContract>()?;
         self.register::<VhtlcV2Contract>()
@@ -1035,6 +1036,15 @@ fn active_offchain_contract_from_stored(
         )?));
     }
 
+    if crate::executor::is_executor_renewal(&stored) {
+        let contract = crate::executor::decode(&stored)?;
+        return Ok(Some(active_offchain_contract(
+            manager,
+            &stored,
+            contract.vtxo(ctx)?,
+        )?));
+    }
+
     if stored.contract_type != ContractType::default_vtxo()
         && stored.contract_type != ContractType::boarding()
     {
@@ -1079,6 +1089,14 @@ fn active_offchain_contract(
 fn offchain_vtxo_data(stored: &StoredContract) -> Result<VtxoContractData, Error> {
     if stored.contract_type == ContractType::delegate_vtxo() {
         return delegate_vtxo_data(stored);
+    }
+    if crate::executor::is_executor_renewal(stored) {
+        let contract = crate::executor::decode(stored)?;
+        return Ok(VtxoContractData {
+            server: contract.server,
+            owner: contract.owner.x_only_public_key().0,
+            exit_delay: contract.exit_delay,
+        });
     }
     two_leaf_vtxo_data(stored)
 }

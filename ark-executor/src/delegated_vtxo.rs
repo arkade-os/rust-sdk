@@ -88,6 +88,8 @@ pub struct DelegatedVtxo {
     owner: PublicKey,
     params: DelegationParams,
     renew_leaf: ScriptBuf,
+    forfeit_leaf: ScriptBuf,
+    exit_leaf: ScriptBuf,
     renew_arkade_script: ScriptBuf,
 }
 
@@ -147,7 +149,7 @@ impl DelegatedVtxo {
             &secp,
             operator_pk,
             owner_xonly,
-            vec![renew_leaf.clone(), forfeit_leaf, exit_leaf],
+            vec![renew_leaf.clone(), forfeit_leaf.clone(), exit_leaf.clone()],
             params.exit_delay,
             network,
         )?;
@@ -157,6 +159,8 @@ impl DelegatedVtxo {
             owner,
             params,
             renew_leaf,
+            forfeit_leaf,
+            exit_leaf,
             renew_arkade_script,
         })
     }
@@ -189,6 +193,25 @@ impl DelegatedVtxo {
 
     pub fn renew_leaf(&self) -> &ScriptBuf {
         &self.renew_leaf
+    }
+
+    /// `<owner> CHECKSIGVERIFY <operator> CHECKSIG`: the owner's collaborative spends.
+    pub fn forfeit_leaf(&self) -> &ScriptBuf {
+        &self.forfeit_leaf
+    }
+
+    /// `<exit_delay> CSV DROP <owner> CHECKSIG`: the owner's unilateral exit.
+    pub fn exit_leaf(&self) -> &ScriptBuf {
+        &self.exit_leaf
+    }
+
+    /// The Arkade Script hashes tweaking the operator's key in this taptree. arkd accepts a spend
+    /// of the contract only if the spending input reveals them, in its
+    /// [`ark_core::renew::ARKADE_TWEAK_KEY`] PSBT field.
+    pub fn arkade_tweaks(&self) -> Vec<[u8; 32]> {
+        vec![ark_script::tweak::arkade_script_hash(
+            &self.renew_arkade_script,
+        )]
     }
 
     /// The covenant of the `renew` leaf, whose hash tweaks the operator's key in it.

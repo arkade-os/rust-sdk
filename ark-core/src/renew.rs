@@ -294,15 +294,7 @@ impl Renewal {
                 }
             }
 
-            if !vtxo.other_arkade_script_hashes.is_empty() {
-                input.unknown.insert(
-                    psbt::raw::Key {
-                        type_value: 222,
-                        key: ARKADE_TWEAK_KEY.to_vec(),
-                    },
-                    vtxo.other_arkade_script_hashes.concat(),
-                );
-            }
+            reveal_arkade_tweaks(input, &vtxo.other_arkade_script_hashes);
         }
 
         Ok(intent)
@@ -477,6 +469,22 @@ fn leaf_keys(leaf: &ScriptBuf) -> Vec<XOnlyPublicKey> {
             _ => None,
         })
         .collect()
+}
+
+/// Reveal on `input` the Arkade Script `hashes` that tweak the signer key in the leaves it does not
+/// spend, so that arkd accepts its taptree. Does nothing if `hashes` is empty.
+pub fn reveal_arkade_tweaks(input: &mut psbt::Input, hashes: &[[u8; 32]]) {
+    if hashes.is_empty() {
+        return;
+    }
+
+    input.unknown.insert(
+        psbt::raw::Key {
+            type_value: 222,
+            key: ARKADE_TWEAK_KEY.to_vec(),
+        },
+        hashes.concat(),
+    );
 }
 
 /// A leaf whose only key is the signer key `signer_pk` tweaked by `arkade_script`:
