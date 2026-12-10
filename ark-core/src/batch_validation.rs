@@ -298,11 +298,11 @@ fn validate_asset_allocations(
                 .outputs
                 .iter()
                 .find(|o| o.output_index as usize == leaf_output)
-                .map(|o| o.amount)
-                .unwrap_or(0);
-            if amount != expected.amount {
+                .map(|o| o.amount);
+            if amount != Some(expected.amount) {
+                let assigned = amount.map_or_else(|| "none".to_string(), |a| a.to_string());
                 return Err(Error::ad_hoc(format!(
-                    "VTXO tree leaf assigns {amount} of asset {asset_id} to output \
+                    "VTXO tree leaf assigns {assigned} of asset {asset_id} to output \
                      {leaf_output}, expected {}",
                     expected.amount
                 )));
