@@ -4,8 +4,8 @@
 //! transaction, we must know that the batch actually pays us. These functions check that:
 //!
 //! - the VTXO tree is rooted in the batch output of the commitment transaction, holds exactly its
-//!   amount, and every output in it is locked to the cosigners of the node that spends it (with the
-//!   operator's sweep path);
+//!   amount, every output in it is locked to the cosigners of the node that spends it (with the
+//!   operator's sweep path), and every node ends with an anchor output;
 //! - the connector tree is rooted in the connector output of the commitment transaction;
 //! - every output our intent asked for is in the VTXO tree leaves (offchain) or in the commitment
 //!   transaction (onchain).
@@ -42,6 +42,7 @@ pub const BATCH_OUTPUT_CONNECTORS_INDEX: u32 = 1;
 ///   outputs add up to that output's amount.
 /// - The batch output and every output spent by another node of the tree pay the aggregate key of
 ///   the spending node's cosigners, tweaked with the operator's sweep leaf.
+/// - Every node ends with the P2A anchor output, which a unilateral exit needs to bump its fee.
 ///
 /// `batch_expiry` and `server_pk` describe the sweep leaf, exactly as they do when signing the tree
 /// in [`crate::batch::sign_batch_tree_tx`].
@@ -88,6 +89,8 @@ pub fn validate_vtxo_tx_graph(
             "batch output is not locked to the VTXO tree root's cosigners",
         ));
     }
+
+    validate_anchors(graph)?;
 
     validate_edges(&secp, &sweep_script, graph)
 }
@@ -185,6 +188,24 @@ pub fn validate_batch_outputs(
                 }
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Every node of the VTXO tree must end with the P2A anchor output: without it, we could not bump
+/// the node's fee to publish it in a unilateral exit.
+fn validate_anchors(graph: &TxGraph) -> Result<(), Error> {
+    let tx = &graph.root().unsigned_tx;
+    if tx.output.last() != Some(&crate::anchor_output()) {
+        return Err(Error::ad_hoc(format!(
+            "VTXO tree node {} does not end with an anchor output",
+            tx.compute_txid()
+        )));
+    }
+
+    for (_, child) in graph.children() {
+        validate_anchors(child)?;
     }
 
     Ok(())
@@ -573,6 +594,20 @@ mod tests {
         let error = batch.validate().unwrap_err().to_string();
 
         assert!(error.contains("expected parent output"), "{error}");
+    }
+
+    #[test]
+    fn rejects_node_without_anchor() {
+        let mut batch = batch();
+        // The anchor holds no sats, so the leaf still adds up to the root output.
+        batch.right.unsigned_tx.output.pop();
+
+        let error = batch.validate().unwrap_err().to_string();
+
+        assert!(
+            error.contains("does not end with an anchor output"),
+            "{error}"
+        );
     }
 
     #[test]
