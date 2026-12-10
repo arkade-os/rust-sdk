@@ -147,8 +147,10 @@ impl TxGraph {
 
         let nb_of_outputs = tx.output.len();
 
-        // The last output is the anchor, so it can never have a child. A graph can be partial and
-        // only list some outputs as children.
+        // The last output is the anchor, so it can never have a child: hence the `- 1`. A graph can
+        // be partial and only list some outputs as children. This bounds the count only; a child
+        // claiming the anchor's index is refused by the VTXO tree checks in `batch_validation`,
+        // since the anchor is not locked to any cosigners.
         if self.children.len() > nb_of_outputs.saturating_sub(1) {
             return Err(Error::ad_hoc(format!(
                 "tx graph node {txid} has {} children, expected at most {}",

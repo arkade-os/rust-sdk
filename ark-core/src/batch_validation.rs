@@ -140,6 +140,8 @@ pub fn validate_batch_outputs(
     let mut used_leaf = HashSet::new();
 
     for (index, output) in intent.proof.unsigned_tx.output.iter().enumerate() {
+        // Nothing to pay: a zero-value output, or an `OP_RETURN` such as the asset packet (which is
+        // unspendable even with a value).
         if output.value == Amount::ZERO || output.script_pubkey.is_op_return() {
             continue;
         }
