@@ -1,4 +1,15 @@
+//! The script of the outputs of the batch tree (the VTXO tree): an aggregate key of the cosigners
+//! of the transaction spending the output, plus a single script leaf letting the Ark server sweep
+//! it after the batch expires.
+//!
+//! A cosigner uses it to check a batch tree before signing it: every output a tree transaction
+//! spends (including the batch output of the commitment transaction, which the root spends) should
+//! pay [`TreeTxOutputScript::script_pubkey`] for the aggregate key of that transaction's cosigners
+//! (see [`crate::batch::extract_cosigner_pks_from_vtxo_psbt`] and
+//! [`crate::batch::aggregate_cosigner_pk`]).
+
 use crate::script::csv_sig_script;
+use crate::script::tr_script_pubkey;
 use bitcoin::key::Secp256k1;
 use bitcoin::secp256k1::All;
 use bitcoin::taproot::LeafVersion;
@@ -16,12 +27,20 @@ pub struct TreeTxOutputScript {
 }
 
 impl TreeTxOutputScript {
+    /// The output script for a batch expiring after `vtxo_tree_expiry`, swept by `server`.
     pub fn new(vtxo_tree_expiry: bitcoin::Sequence, server: XOnlyPublicKey) -> Self {
         let script = csv_sig_script(vtxo_tree_expiry, server);
 
         Self { script }
     }
 
+    /// The server's sweep leaf: a CSV of the batch expiry, then a signature of the server.
+    pub fn sweep_script(&self) -> &ScriptBuf {
+        &self.script
+    }
+
+    /// The taproot tree of an output with `aggregate_pk` as internal key and the sweep leaf as its
+    /// only leaf.
     pub fn sweep_spend_leaf(
         &self,
         secp: &Secp256k1<All>,
@@ -32,5 +51,10 @@ impl TreeTxOutputScript {
             .expect("valid sweep leaf")
             .finalize(secp, aggregate_pk)
             .expect("can be finalized")
+    }
+
+    /// The `script_pubkey` of a batch tree output that the cosigners with `aggregate_pk` spend.
+    pub fn script_pubkey(&self, secp: &Secp256k1<All>, aggregate_pk: XOnlyPublicKey) -> ScriptBuf {
+        tr_script_pubkey(&self.sweep_spend_leaf(secp, aggregate_pk))
     }
 }
