@@ -90,8 +90,8 @@ pub fn renewal_fee(server_info: &server::Info, renewal: &Renewal) -> Result<Amou
 ///
 /// - the fee is priced first, and a fee above the covenants' `max_fee` is refused before anything
 ///   is registered;
-/// - the delete proof is signed up front, and the intent is deleted if the renewal fails before
-///   its forfeits are sent: an intent left queued would hold the VTXOs until arkd drops it;
+/// - the delete proof is signed up front, and the intent is deleted if the renewal fails before its
+///   forfeits are sent: an intent left queued would hold the VTXOs until arkd drops it;
 /// - the VTXO tree is validated against the renewed outputs before co-signing it, and events of
 ///   other batches are ignored (see [`join_batch`]).
 ///
