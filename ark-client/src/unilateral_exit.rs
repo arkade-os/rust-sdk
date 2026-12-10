@@ -370,6 +370,8 @@ where
                 return Ok((tx, prevouts));
             }
 
+            // Sized for a transaction with change. If the next one drops its change, this
+            // over-selects slightly; the excess returns as change or, if dust, goes to the miner.
             fee = needed_fee;
         }
 

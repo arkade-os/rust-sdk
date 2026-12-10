@@ -1031,8 +1031,9 @@ async fn wait_for_vtxo(
 }
 
 const EXIT_FEE: Amount = Amount::from_sat(1_000);
-/// Fee rate of the on-chain send after a unilateral exit, in sat/vB.
-const SEND_FEE_RATE: f64 = 1.0;
+/// Fee rate of the on-chain send after a unilateral exit, in sat/vB. It differs from the test
+/// backend's 1 sat/vB so the test shows the requested rate is used.
+const SEND_FEE_RATE: f64 = 2.0;
 
 fn onchain_address() -> bitcoin::Address {
     bitcoin::Address::<NetworkUnchecked>::from_str("bcrt1q8df4sx3hz63tq44ve3q6tr4qz0q30usk5sntpt")
