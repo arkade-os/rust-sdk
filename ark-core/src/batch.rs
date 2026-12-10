@@ -687,6 +687,12 @@ pub(crate) fn extract_cosigner_pks_from_vtxo_psbt(psbt: &Psbt) -> Result<Vec<Pub
 ///
 /// The owner pre-signs the intent and forfeit transactions, allowing another party to complete the
 /// settlement at a later time.
+#[deprecated(
+    since = "0.14.0",
+    note = "the delegator flow needs the owner to pre-sign every renewal; renew covenant VTXOs \
+            without the owner's key instead, with an Arkade Executor (`ark-executor`) or \
+            `renew::Renewal`"
+)]
 #[derive(Debug, Clone)]
 pub struct Delegate {
     pub intent: Intent,
@@ -712,6 +718,13 @@ pub struct Delegate {
 /// # Returns
 ///
 /// A [`Delegate`] struct containing unsigned PSBTs ready for signing.
+#[deprecated(
+    since = "0.14.0",
+    note = "the delegator flow needs the owner to pre-sign every renewal; renew covenant VTXOs \
+            without the owner's key instead, with an Arkade Executor (`ark-executor`) or \
+            `renew::Renewal`"
+)]
+#[allow(deprecated)]
 pub fn prepare_delegate_psbts(
     intent_inputs: Vec<intent::Input>,
     outputs: Vec<intent::Output>,
@@ -737,6 +750,13 @@ pub fn prepare_delegate_psbts(
 ///
 /// If `valid_at` is `None`, the current time is used and the intent expires in 2 minutes (same as
 /// [`prepare_delegate_psbts`]).
+#[deprecated(
+    since = "0.14.0",
+    note = "the delegator flow needs the owner to pre-sign every renewal; renew covenant VTXOs \
+            without the owner's key instead, with an Arkade Executor (`ark-executor`) or \
+            `renew::Renewal`"
+)]
+#[allow(deprecated)]
 pub fn prepare_delegate_psbts_at(
     intent_inputs: Vec<intent::Input>,
     outputs: Vec<intent::Output>,
@@ -1071,6 +1091,13 @@ fn derive_vtxo_connector_map_delegate(
 /// # Errors
 ///
 /// Returns an error if signing fails.
+#[deprecated(
+    since = "0.14.0",
+    note = "the delegator flow needs the owner to pre-sign every renewal; renew covenant VTXOs \
+            without the owner's key instead, with an Arkade Executor (`ark-executor`) or \
+            `renew::Renewal`"
+)]
+#[allow(deprecated)]
 pub fn sign_delegate_psbts<S>(
     mut sign_fn: S,
     intent_psbt: &mut Psbt,

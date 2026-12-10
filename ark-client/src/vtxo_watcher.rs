@@ -1,8 +1,11 @@
-//! Background VTXO watcher that auto-delegates and auto-renews VTXOs.
+//! Background VTXO watcher that keeps VTXOs renewed.
 //!
 //! Full behavior:
-//! - On new VTXOs received: submit them to the delegator service for future renewal
-//! - On new VTXOs received: self-renew VTXOs that are close to expiry (safety net)
+//! - With an executor ([`Client::start_vtxo_watcher_with_executor`]): keep the wallet's executor
+//!   renewal registrations alive, and leave the coins they cover to the executor
+//! - With a legacy delegator ([`Client::start_vtxo_watcher`], deprecated): submit new VTXOs to the
+//!   delegator service for future renewal
+//! - Self-renew VTXOs that are close to expiry and that no executor covers (safety net)
 //! - On stream error: reconnect with exponential backoff
 
 use crate::error::ErrorContext;
@@ -23,7 +26,11 @@ use ark_core::server::VirtualTxOutPoint;
 use ark_core::ArkAddress;
 #[cfg(test)]
 use ark_core::Vtxo;
+#[allow(deprecated)]
 use ark_delegator::DelegatorClient;
+use ark_executor::DelegationStatus;
+use ark_executor::ExecutorClient;
+use ark_executor::DEFAULT_RENEWAL_TEMPLATE_ID;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
@@ -97,6 +104,14 @@ impl Default for VtxoWatcherConfig {
     }
 }
 
+/// Who renews the wallet's VTXOs besides the wallet itself.
+#[derive(Clone)]
+#[allow(deprecated)]
+enum Renewer {
+    Delegator(Arc<DelegatorClient>),
+    Executor(Arc<ExecutorClient>),
+}
+
 #[derive(Debug, PartialEq)]
 enum WatcherWork {
     NewVtxos { vtxos: Vec<VirtualTxOutPoint> },
@@ -138,16 +153,51 @@ where
     /// task.
     ///
     /// Returns a [`VtxoWatcherHandle`] that stops the watcher when dropped.
+    #[deprecated(
+        since = "0.14.0",
+        note = "the delegator needs pre-signed renewals; register with an Arkade Executor \
+                (`Client::register_executor_renewal`) and use \
+                `Client::start_vtxo_watcher_with_executor`"
+    )]
+    #[allow(deprecated)]
     pub fn start_vtxo_watcher(
         self: &Arc<Self>,
         delegator: Arc<DelegatorClient>,
+        config: VtxoWatcherConfig,
+    ) -> VtxoWatcherHandle {
+        self.start_watcher(Renewer::Delegator(delegator), config)
+    }
+
+    /// Start a background task that keeps the wallet's VTXOs renewed with an Arkade Executor:
+    ///
+    /// 1. **Keeps registered** the wallet's executor renewal contracts
+    ///    ([`Client::register_executor_renewal`]): a registration the executor has dropped is
+    ///    registered again. The executor renews the coins at those addresses itself.
+    /// 2. **Self-renews** VTXOs that are close to expiry and that no live registration covers, into
+    ///    the newest live executor renewal address, so that the executor covers them from then on
+    /// 3. **Migrates** funds off deprecated server signers, as [`Client::start_vtxo_watcher`]
+    ///
+    /// Reconnects automatically with exponential backoff (1s → 2s → … → 30s) on stream errors.
+    ///
+    /// Returns a [`VtxoWatcherHandle`] that stops the watcher when dropped.
+    pub fn start_vtxo_watcher_with_executor(
+        self: &Arc<Self>,
+        executor: Arc<ExecutorClient>,
+        config: VtxoWatcherConfig,
+    ) -> VtxoWatcherHandle {
+        self.start_watcher(Renewer::Executor(executor), config)
+    }
+
+    fn start_watcher(
+        self: &Arc<Self>,
+        renewer: Renewer,
         config: VtxoWatcherConfig,
     ) -> VtxoWatcherHandle {
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let client = Arc::clone(self);
         tokio::spawn(async move {
-            run_watcher_loop(client, delegator, config, stop_rx).await;
+            run_watcher_loop(client, renewer, config, stop_rx).await;
             tracing::debug!("VTXO watcher stopped");
         });
 
@@ -158,7 +208,7 @@ where
 /// Outer loop that reconnects on stream errors with exponential backoff.
 async fn run_watcher_loop<B, W>(
     client: Arc<Client<B, W>>,
-    delegator: Arc<DelegatorClient>,
+    renewer: Renewer,
     config: VtxoWatcherConfig,
     mut stop_rx: watch::Receiver<bool>,
 ) where
@@ -202,9 +252,10 @@ async fn run_watcher_loop<B, W>(
 
         let worker_handle = tokio::spawn({
             let client = client.clone();
-            let delegator = delegator.clone();
+            let renewer = renewer.clone();
             async move {
                 let mut seen_unspent_outpoints = HashSet::<OutPoint>::new();
+                let mut executor_watches = ExecutorWatches::default();
 
                 while let Some(first) = work_rx.recv().await {
                     // Handle one guaranteed message to start the batch.
@@ -227,7 +278,18 @@ async fn run_watcher_loop<B, W>(
                         }
                     }
 
-                    if should_sync {
+                    let delegator = match &renewer {
+                        Renewer::Delegator(delegator) => Some(delegator),
+                        Renewer::Executor(executor) => {
+                            if should_sync || !executor_watches.refreshed {
+                                executor_watches =
+                                    refresh_executor_watches(&client, executor).await;
+                            }
+                            None
+                        }
+                    };
+
+                    if let (true, Some(_)) = (should_sync, delegator) {
                         match collect_new_delegation_candidates(
                             &client,
                             &mut seen_unspent_outpoints,
@@ -249,7 +311,7 @@ async fn run_watcher_loop<B, W>(
                         }
                     }
 
-                    if !pending_vtxos.is_empty() {
+                    if let (false, Some(delegator)) = (pending_vtxos.is_empty(), delegator) {
                         let mut deduped = Vec::new();
                         let mut seen = HashSet::new();
                         for vtxo in pending_vtxos {
@@ -259,11 +321,11 @@ async fn run_watcher_loop<B, W>(
                         }
 
                         tracing::debug!(count = deduped.len(), "Processing VTXOs for delegation");
-                        delegate_vtxos(&client, &delegator, &deduped).await;
+                        delegate_vtxos(&client, delegator, &deduped).await;
                     }
 
                     if should_renew {
-                        renew_expiring_vtxos(&client).await;
+                        renew_expiring_vtxos(&client, &executor_watches).await;
                     }
                 }
             }
@@ -586,6 +648,7 @@ struct DelegatorState {
 }
 
 /// Fetch and parse delegator info into a usable form.
+#[allow(deprecated)] // the legacy delegator flow
 async fn fetch_delegator_state(delegator: &DelegatorClient) -> Result<DelegatorState, Error> {
     let info = delegator
         .info()
@@ -697,6 +760,7 @@ fn calculate_valid_at(group_vtxos: &[&AnnotatedVtxo], dust: Amount) -> u64 {
 /// Submit newly received VTXOs to the delegator service for future auto-renewal.
 ///
 /// Only the affected outpoints are delegated; spend metadata is resolved through contracts.
+#[allow(deprecated)] // the legacy delegator flow
 async fn delegate_vtxos<B, W>(
     client: &Arc<Client<B, W>>,
     delegator: &DelegatorClient,
@@ -895,6 +959,7 @@ where
 }
 
 /// Prepare, sign, and submit a single delegation group.
+#[allow(deprecated)] // the legacy delegator flow
 async fn delegate_group<B, W>(
     client: &Client<B, W>,
     delegator: &DelegatorClient,
@@ -950,16 +1015,123 @@ async fn delegate_group<B, W>(
 /// Fraction of VTXO lifetime remaining at which we self-renew as a safety net.
 const SELF_RENEW_REMAINING_FRACTION: f64 = 0.10;
 
+/// The wallet's executor renewal registrations, as the executor last reported them.
+#[derive(Debug, Default)]
+struct ExecutorWatches {
+    /// Whether the executor has been asked at least once.
+    refreshed: bool,
+    /// Scripts of the contracts the executor renews.
+    covered: HashSet<ScriptBuf>,
+    /// The newest live renewal address, which self-renewal settles into.
+    destination: Option<ArkAddress>,
+}
+
+/// Ask the executor about each of the wallet's renewal contracts, and register again those it no
+/// longer renews: it lets a registration lapse, for one that held no coin for a while.
+///
+/// A contract the executor cannot be asked about counts as not covered, so that the wallet renews
+/// its coins itself.
+async fn refresh_executor_watches<B, W>(
+    client: &Client<B, W>,
+    executor: &ExecutorClient,
+) -> ExecutorWatches
+where
+    B: Blockchain + Send + Sync + 'static,
+    W: OnchainWallet + Send + Sync + 'static,
+{
+    let mut watches = ExecutorWatches {
+        refreshed: true,
+        ..Default::default()
+    };
+
+    let contracts = match client.executor_renewal_contracts() {
+        Ok(contracts) => contracts,
+        Err(e) => {
+            tracing::warn!("Failed to list executor renewal contracts: {e}");
+            return watches;
+        }
+    };
+    let network = match client.server_info().await {
+        Ok(info) => info.network,
+        Err(e) => {
+            tracing::warn!("Failed to read server info for executor renewal: {e}");
+            return watches;
+        }
+    };
+    let ctx = ark_core::contract::ContractContext::new(network);
+
+    // Newest first, so the first live one is the destination.
+    for (address, contract) in contracts {
+        let delegated = match contract.delegated_vtxo(&ctx) {
+            Ok(delegated) => delegated,
+            Err(e) => {
+                tracing::warn!(%address, "Invalid executor renewal contract: {e}");
+                continue;
+            }
+        };
+
+        let live = match executor.get_delegation(&address.encode()).await {
+            Ok(details) => {
+                details.delegation.status == DelegationStatus::Active
+                    && details
+                        .delegation
+                        .expires_at
+                        .is_none_or(|expires_at| expires_at > crate::utils::unix_now().unwrap_or(0))
+            }
+            Err(ark_executor::Error::NotFound(_)) => false,
+            Err(e) => {
+                tracing::warn!(%address, "Failed to read executor renewal: {e}");
+                continue;
+            }
+        };
+
+        let live = live || {
+            tracing::info!(%address, "Registering lapsed executor renewal again");
+            match executor
+                .register_delegation(DEFAULT_RENEWAL_TEMPLATE_ID, &delegated.variables(), None)
+                .await
+            {
+                Ok(delegation) => delegation.status == DelegationStatus::Active,
+                Err(e) => {
+                    tracing::warn!(%address, "Failed to register executor renewal again: {e}");
+                    false
+                }
+            }
+        };
+
+        if live {
+            watches.covered.insert(delegated.script_pubkey());
+            if watches.destination.is_none() {
+                watches.destination = Some(address);
+            }
+        }
+    }
+
+    watches
+}
+
 /// Select VTXOs that should be self-renewed.
 ///
 /// Includes all recoverable VTXOs (expired, swept, or sub-dust) plus VTXOs whose remaining lifetime
 /// is less than [`SELF_RENEW_REMAINING_FRACTION`] of their total lifetime.
-fn select_vtxos_for_self_renewal(vtxos: &[AnnotatedVtxo], dust: Amount, now: i64) -> Vec<OutPoint> {
+///
+/// A VTXO a live executor registration covers is left to the executor, unless it is already
+/// recoverable: the executor missed it.
+fn select_vtxos_for_self_renewal(
+    vtxos: &[AnnotatedVtxo],
+    dust: Amount,
+    now: i64,
+    covered: &HashSet<ScriptBuf>,
+) -> Vec<OutPoint> {
     let selected: Vec<_> = vtxos
         .iter()
         .filter(|entry| {
             if entry.vtxo().is_recoverable(dust) {
                 return true;
+            }
+
+            if covered.contains(&entry.vtxo().script) {
+                return false;
             }
 
             if entry.vtxo().expires_at <= 0 || entry.vtxo().created_at <= 0 {
@@ -983,7 +1155,7 @@ fn select_vtxos_for_self_renewal(vtxos: &[AnnotatedVtxo], dust: Amount, now: i64
 }
 
 /// Self-renew VTXOs that are close to expiry or already recoverable.
-async fn renew_expiring_vtxos<B, W>(client: &Client<B, W>)
+async fn renew_expiring_vtxos<B, W>(client: &Client<B, W>, executor_watches: &ExecutorWatches)
 where
     B: Blockchain + Send + Sync + 'static,
     W: OnchainWallet + Send + Sync + 'static,
@@ -1013,7 +1185,8 @@ where
         .as_secs() as i64;
 
     let unspent: Vec<_> = vtxo_list.all_unspent().cloned().collect();
-    let expiring_outpoints = select_vtxos_for_self_renewal(&unspent, server_info.dust, now);
+    let expiring_outpoints =
+        select_vtxos_for_self_renewal(&unspent, server_info.dust, now, &executor_watches.covered);
 
     if expiring_outpoints.is_empty() {
         return;
@@ -1028,12 +1201,13 @@ where
     // The watcher picked these VTXOs, so skip any that cost more in intent fees than they are
     // worth rather than failing the whole renewal.
     match client
-        .settle_vtxos_with_server_info(
+        .settle_vtxos_to_with_server_info(
             &mut rng,
             &server_info,
             &expiring_outpoints,
             &[],
             UneconomicInputs::Skip,
+            executor_watches.destination,
         )
         .await
     {
@@ -1252,6 +1426,7 @@ mod tests {
             &[expired.clone(), subdust.clone(), fresh],
             Amount::from_sat(500),
             now,
+            &HashSet::new(),
         );
 
         assert_eq!(
@@ -1274,9 +1449,36 @@ mod tests {
             std::slice::from_ref(&near_expiry),
             Amount::from_sat(500),
             now,
+            &HashSet::new(),
         );
 
         assert_eq!(selected, vec![near_expiry.vtxo().outpoint]);
+    }
+
+    #[test]
+    fn select_vtxos_for_self_renewal_leaves_covered_coins_to_the_executor() {
+        let covered_script = ScriptBuf::from_bytes(vec![0x51]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let covered = mk_contract_vtxo(covered_script.clone(), 10_000, now + 50, 0);
+        let missed = mk_contract_vtxo(covered_script.clone(), 10_000, now - 1, 1);
+        let uncovered = mk_contract_vtxo(ScriptBuf::new(), 10_000, now + 50, 2);
+
+        let selected = select_vtxos_for_self_renewal(
+            &[covered, missed.clone(), uncovered.clone()],
+            Amount::from_sat(500),
+            now,
+            &HashSet::from([covered_script]),
+        );
+
+        // An expired coin is recoverable: the executor missed it, so the wallet settles it.
+        assert_eq!(
+            selected,
+            vec![missed.vtxo().outpoint, uncovered.vtxo().outpoint]
+        );
     }
 
     #[test]
@@ -1290,8 +1492,12 @@ mod tests {
         let subdust1 = mk_contract_vtxo(script.clone(), 100, now + 10_000, 0);
         let subdust2 = mk_contract_vtxo(script, 200, now + 10_000, 1);
 
-        let selected =
-            select_vtxos_for_self_renewal(&[subdust1, subdust2], Amount::from_sat(500), now);
+        let selected = select_vtxos_for_self_renewal(
+            &[subdust1, subdust2],
+            Amount::from_sat(500),
+            now,
+            &HashSet::new(),
+        );
 
         assert!(selected.is_empty());
     }

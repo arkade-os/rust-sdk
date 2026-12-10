@@ -254,6 +254,7 @@ where
             mut checkpoint_txs,
         } = build_asset_send_transactions(&receivers, &change_address, &vtxo_inputs, &server_info)
             .map_err(Error::from)?;
+        self.reveal_arkade_tweaks_in_ark_tx(&mut ark_tx, &checkpoint_txs)?;
         for (i, checkpoint) in checkpoint_txs.iter_mut().enumerate() {
             sign_ark_transaction(self.make_sign_fn(), &mut ark_tx, i)?;
             sign_checkpoint_transaction(self.make_sign_fn(), checkpoint)?;
@@ -580,6 +581,7 @@ where
         checkpoint_txs: Vec<bitcoin::Psbt>,
         used_pk: XOnlyPublicKey,
     ) -> Result<PendingTx, Error> {
+        self.reveal_arkade_tweaks_in_ark_tx(&mut ark_tx, &checkpoint_txs)?;
         for i in 0..checkpoint_txs.len() {
             sign_ark_transaction(self.make_sign_fn(), &mut ark_tx, i)?;
         }
@@ -798,13 +800,14 @@ where
                     ))
                 };
 
-            let get_pending_intent = intent::make_intent(
+            let mut get_pending_intent = intent::make_intent(
                 sign_for_vtxo_fn,
                 sign_for_onchain_fn,
                 vtxo_inputs,
                 vec![],
                 message,
             )?;
+            self.reveal_arkade_tweaks_in_intent(&mut get_pending_intent)?;
 
             let pending_txs = self
                 .network_client()

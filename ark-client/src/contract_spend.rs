@@ -259,6 +259,7 @@ where
 
             response.signed_ark_tx.unsigned_tx.compute_txid()
         } else {
+            self.reveal_arkade_tweaks_in_ark_tx(&mut ark_tx, &checkpoint_txs)?;
             for i in 0..vtxo_inputs.len() {
                 sign_ark_transaction(sign_fn, &mut ark_tx, i)
                     .map_err(Error::from)
