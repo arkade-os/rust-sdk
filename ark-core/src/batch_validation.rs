@@ -96,15 +96,15 @@ pub fn validate_vtxo_tx_graph(
 }
 
 /// Check that the connector tree is rooted in output [`BATCH_OUTPUT_CONNECTORS_INDEX`] of the
-/// commitment transaction `commitment_tx`, and that it is coherent (see [`TxGraph::validate`]).
+/// commitment transaction `commitment_tx`, does not spend more than that output holds, and is
+/// coherent (see [`TxGraph::validate`]).
 pub fn validate_connectors_tx_graph(graph: &TxGraph, commitment_tx: &Psbt) -> Result<(), Error> {
     let commitment_tx = &commitment_tx.unsigned_tx;
 
-    if commitment_tx.output.len() <= BATCH_OUTPUT_CONNECTORS_INDEX as usize {
-        return Err(Error::ad_hoc(
-            "commitment transaction has no connector output",
-        ));
-    }
+    let connector_output = commitment_tx
+        .output
+        .get(BATCH_OUTPUT_CONNECTORS_INDEX as usize)
+        .ok_or_else(|| Error::ad_hoc("commitment transaction has no connector output"))?;
 
     graph.validate()?;
 
@@ -115,6 +115,15 @@ pub fn validate_connectors_tx_graph(graph: &TxGraph, commitment_tx: &Psbt) -> Re
         return Err(Error::ad_hoc(format!(
             "connector tree root spends {}, expected connector output {expected_input}",
             root.input[0].previous_output
+        )));
+    }
+
+    // Less is fine: the root may pay a fee.
+    let root_sum = sum_outputs(&root.output)?;
+    if root_sum > connector_output.value {
+        return Err(Error::ad_hoc(format!(
+            "connector tree root outputs add up to {root_sum}, but the connector output holds only {}",
+            connector_output.value
         )));
     }
 
@@ -197,11 +206,28 @@ pub fn validate_batch_outputs(
 
 /// Every node of the VTXO tree must end with the P2A anchor output: without it, we could not bump
 /// the node's fee to publish it in a unilateral exit.
+///
+/// Only one: a second zero-value anchor would make the node carry two dust outputs, which standard
+/// relay policy rejects.
 fn validate_anchors(graph: &TxGraph) -> Result<(), Error> {
     let tx = &graph.root().unsigned_tx;
-    if tx.output.last() != Some(&crate::anchor_output()) {
+    let anchor = crate::anchor_output();
+
+    if tx.output.last() != Some(&anchor) {
         return Err(Error::ad_hoc(format!(
             "VTXO tree node {} does not end with an anchor output",
+            tx.compute_txid()
+        )));
+    }
+
+    let anchors = tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey == anchor.script_pubkey)
+        .count();
+    if anchors != 1 {
+        return Err(Error::ad_hoc(format!(
+            "VTXO tree node {} has {anchors} anchor outputs, expected 1",
             tx.compute_txid()
         )));
     }
@@ -618,6 +644,48 @@ mod tests {
         let connector = node(
             OutPoint::new(txid(&batch.commitment), BATCH_OUTPUT_CONNECTORS_INDEX),
             vec![anchor()],
+            &[],
+        );
+        let graph = TxGraph::new(vec![chunk(connector, &[])]).unwrap();
+
+        validate_connectors_tx_graph(&graph, &batch.commitment).unwrap();
+    }
+
+    #[test]
+    fn rejects_node_with_two_anchors() {
+        let mut batch = batch();
+        // A second zero-value anchor changes neither the payment nor the leaf's total.
+        batch.right.unsigned_tx.output.insert(1, anchor());
+
+        let error = batch.validate().unwrap_err().to_string();
+
+        assert!(error.contains("has 2 anchor outputs"), "{error}");
+    }
+
+    #[test]
+    fn rejects_connector_root_spending_more_than_connector_output() {
+        let batch = batch();
+        // The connector output holds 330 sats.
+        let connector = node(
+            OutPoint::new(txid(&batch.commitment), BATCH_OUTPUT_CONNECTORS_INDEX),
+            vec![txout(331, vtxo_script(50)), anchor()],
+            &[],
+        );
+        let graph = TxGraph::new(vec![chunk(connector, &[])]).unwrap();
+
+        let error = validate_connectors_tx_graph(&graph, &batch.commitment)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("holds only 0.00000330 BTC"), "{error}");
+    }
+
+    #[test]
+    fn accepts_connector_root_paying_a_fee() {
+        let batch = batch();
+        let connector = node(
+            OutPoint::new(txid(&batch.commitment), BATCH_OUTPUT_CONNECTORS_INDEX),
+            vec![txout(300, vtxo_script(50)), anchor()],
             &[],
         );
         let graph = TxGraph::new(vec![chunk(connector, &[])]).unwrap();

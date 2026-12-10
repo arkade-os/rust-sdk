@@ -2699,6 +2699,13 @@ mod tests {
         );
     }
 
+    fn server_pk() -> XOnlyPublicKey {
+        let secp = Secp256k1::new();
+        Keypair::from_secret_key(&secp, &secp256k1::SecretKey::from_slice(&[1; 32]).unwrap())
+            .x_only_public_key()
+            .0
+    }
+
     fn single_node_tree(root_input: OutPoint) -> TxGraph {
         let root = psbt(root_input, vec![txout(3_000, 9), ark_core::anchor_output()]);
         TxGraph::new(vec![TxGraphChunk {
@@ -2714,7 +2721,7 @@ mod tests {
         let commitment = commitment_tx();
         let tree = single_node_tree(OutPoint::new(commitment.unsigned_tx.compute_txid(), 0));
         let intent = intent(vec![txout(3_000, 9)], vec![]);
-        let server_pk = XOnlyPublicKey::from_slice(&[2; 32]).unwrap();
+        let server_pk = server_pk();
 
         let error = validate_batch(&tree, &commitment, None, server_pk, &intent)
             .unwrap_err()
@@ -2728,7 +2735,7 @@ mod tests {
         let commitment = commitment_tx();
         let tree = single_node_tree(OutPoint::new(commitment.unsigned_tx.compute_txid(), 1));
         let intent = intent(vec![txout(3_000, 9)], vec![]);
-        let server_pk = XOnlyPublicKey::from_slice(&[2; 32]).unwrap();
+        let server_pk = server_pk();
 
         let error = validate_batch(&tree, &commitment, Some(Sequence(144)), server_pk, &intent)
             .unwrap_err()
