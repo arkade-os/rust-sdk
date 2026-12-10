@@ -4,6 +4,7 @@
 //! The packet is embedded in a Bitcoin transaction via an OP_RETURN output.
 
 use crate::asset::AssetId;
+use crate::extension::encode_uvarint;
 use crate::Error;
 use bitcoin::TxOut;
 
@@ -384,23 +385,6 @@ pub fn add_asset_packet_to_psbt(psbt: &mut bitcoin::Psbt, packet: &Packet) -> Re
         .map_err(Error::ad_hoc)?;
 
     Ok(())
-}
-
-/// Encode a uvarint (LEB128 unsigned variable-length integer).
-///
-/// This matches Go's `binary.PutUvarint` / protobuf unsigned varint encoding.
-fn encode_uvarint(buf: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]
