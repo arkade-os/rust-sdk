@@ -276,7 +276,9 @@ where
         to_amount: Amount,
         fee_rate: f64,
     ) -> Result<(Transaction, Vec<TxOut>), Error> {
-        if !fee_rate.is_finite() || fee_rate < 0.0 {
+        // A transaction without a fee doesn't relay, so a zero fee rate is as invalid as a negative
+        // one.
+        if !fee_rate.is_finite() || fee_rate <= 0.0 {
             return Err(Error::ad_hoc(format!("invalid fee rate {fee_rate} sat/vB")));
         }
 
@@ -329,6 +331,11 @@ where
                 )
                 .collect::<Vec<_>>();
 
+            let total_in = prevouts.iter().map(|o| o.value).sum::<Amount>();
+            let leftover = total_in.checked_sub(to_amount).ok_or_else(|| {
+                Error::ad_hoc(format!("selected inputs do not cover amount {to_amount}"))
+            })?;
+
             let build = |fee| {
                 create_unilateral_exit_transaction(
                     to_address.clone(),
@@ -341,21 +348,26 @@ where
                 )
                 .map_err(Error::from)
             };
+            // What the transaction actually pays. Dropping dust change hands it to the miner, so
+            // this can be more than the fee passed to `build`.
+            let paid = |tx: &Transaction| {
+                let total_out = tx.output.iter().map(|o| o.value).sum::<Amount>();
+                total_in.checked_sub(total_out).unwrap_or(Amount::ZERO)
+            };
 
             let tx = build(fee)?;
             let needed_fee = fee_for(&tx);
-            if fee >= needed_fee {
+            if paid(&tx) >= needed_fee {
                 return Ok((tx, prevouts));
             }
 
-            // These inputs can't pay for a transaction with change. Without the change output the
+            // Retry with the same inputs before selecting more. If the leftover can pay for the
+            // transaction with change, pay exactly that fee. Otherwise drop the change output: the
             // transaction is smaller, so the leftover may still cover its fee.
-            let leftover = prevouts.iter().map(|o| o.value).sum::<Amount>() - to_amount;
-            if leftover < needed_fee {
-                let tx = build(leftover)?;
-                if leftover >= fee_for(&tx) {
-                    return Ok((tx, prevouts));
-                }
+            let retry_fee = needed_fee.min(leftover);
+            let tx = build(retry_fee)?;
+            if paid(&tx) >= fee_for(&tx) {
+                return Ok((tx, prevouts));
             }
 
             fee = needed_fee;

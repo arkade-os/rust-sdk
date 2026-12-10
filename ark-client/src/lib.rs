@@ -2749,6 +2749,30 @@ mod digest_guard_tests {
     }
 
     #[tokio::test]
+    async fn send_on_chain_rejects_a_fee_rate_that_pays_no_fee() {
+        install_crypto_provider();
+
+        let client = connect_test_client(MockArkServer::default()).await;
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[2; 32]).unwrap());
+        let to_address =
+            Address::p2tr(&secp, keypair.x_only_public_key().0, None, Network::Regtest);
+
+        for fee_rate in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let err = client
+                .create_send_on_chain_transaction_inner(
+                    to_address.clone(),
+                    Amount::from_sat(10_000),
+                    fee_rate,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid fee rate"), "unexpected error: {err}");
+        }
+    }
+
+    #[tokio::test]
     async fn refresh_rejects_invalid_checkpoint_tapscript_and_keeps_cached_info() {
         install_crypto_provider();
 
