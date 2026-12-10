@@ -124,6 +124,20 @@ pub fn packet_txout(packet_type: u8, packet_payload: &[u8]) -> TxOut {
     }
 }
 
+/// An extension output carrying `packets`, each a packet type and its payload, in order.
+pub fn extension_txout<'a>(packets: impl IntoIterator<Item = (u8, &'a [u8])>) -> TxOut {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&MAGIC_BYTES);
+    for (packet_type, packet_payload) in packets {
+        push_packet(&mut payload, packet_type, packet_payload);
+    }
+
+    TxOut {
+        value: Amount::ZERO,
+        script_pubkey: op_return_script(&payload),
+    }
+}
+
 pub fn add_packet_to_psbt(
     psbt: &mut bitcoin::Psbt,
     packet_type: u8,

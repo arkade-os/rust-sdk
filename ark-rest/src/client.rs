@@ -985,6 +985,18 @@ fn subscription_filter_to_model(filter: &SubscriptionFilter) -> models::Subscrip
     }
 }
 
+impl ark_core::batch_join::IntentServer for Client {
+    type Error = Error;
+
+    async fn register_intent(&self, intent: ark_core::intent::Intent) -> Result<String, Error> {
+        Client::register_intent(self, intent.message(), &intent.proof).await
+    }
+
+    async fn delete_intent(&self, intent: ark_core::intent::Intent) -> Result<(), Error> {
+        Client::delete_intent(self, intent.message(), &intent.proof).await
+    }
+}
+
 impl ark_core::batch_join::BatchServer for Client {
     type Error = Error;
 

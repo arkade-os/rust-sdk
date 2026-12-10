@@ -8,7 +8,8 @@ use crate::Error;
 use bitcoin::TxOut;
 
 /// TLV type byte for the asset packet.
-const ASSET_PACKET_TYPE: u8 = 0x00;
+/// The extension packet type of an asset packet.
+pub const ASSET_PACKET_TYPE: u8 = 0x00;
 
 /// Presence byte bits for Group optional fields.
 const PRESENCE_ASSET_ID: u8 = 0x01;
