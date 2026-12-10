@@ -2691,6 +2691,41 @@ mod digest_guard_tests {
     }
 
     #[tokio::test]
+    async fn send_refuses_asset_receiver_below_dust_before_selecting_coins() {
+        install_crypto_provider();
+
+        let mock = MockArkServer::default();
+        let state = mock.state.clone();
+        let client = connect_test_client(mock).await;
+
+        let dust = client.dust().await.unwrap();
+        let (address, _) = client.get_offchain_address().await.unwrap();
+        let receiver = ark_core::send::SendReceiver {
+            address,
+            amount: dust - Amount::ONE_SAT,
+            assets: vec![ark_core::Asset {
+                asset_id: AssetId {
+                    txid: bitcoin::hashes::Hash::from_byte_array([7; 32]),
+                    group_index: 0,
+                },
+                amount: 1,
+            }],
+        };
+
+        let err = client.send(vec![receiver.clone()]).await.unwrap_err();
+        assert!(err.to_string().contains("below dust"), "{err}");
+
+        let err = client
+            .send_selection(&[OutPoint::null()], vec![receiver])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("below dust"), "{err}");
+
+        // Refused before coin selection asked the server for VTXOs.
+        assert_eq!(state.list_vtxos_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn server_info_uses_fresh_cache_without_refetching() {
         install_crypto_provider();
 
