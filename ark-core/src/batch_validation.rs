@@ -8,8 +8,11 @@
 //!   operator's sweep path), and every node ends with an anchor output;
 //! - the connector tree is rooted in the connector output of the commitment transaction;
 //! - every output our intent asked for is in the VTXO tree leaves (offchain) or in the commitment
-//!   transaction (onchain).
+//!   transaction (onchain), and the leaves keep the assets our intent assigns to those outputs.
 
+use crate::asset::packet::find_asset_packet;
+use crate::asset::packet::DecodedAssetGroup;
+use crate::asset::packet::DecodedAssetInput;
 use crate::batch::extract_cosigner_pks_from_vtxo_psbt;
 use crate::conversions::from_musig_xonly;
 use crate::conversions::to_musig_pk;
@@ -27,6 +30,7 @@ use bitcoin::Sequence;
 use bitcoin::TxOut;
 use bitcoin::XOnlyPublicKey;
 use musig::musig;
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 /// The index of the commitment transaction output that the VTXO tree spends.
@@ -136,6 +140,10 @@ pub fn validate_connectors_tx_graph(graph: &TxGraph, commitment_tx: &Psbt) -> Re
 /// Each output of the batch accounts for at most one output of the intent. Outputs that pay
 /// nothing (no amount, or an `OP_RETURN` such as an asset packet) are not checked.
 ///
+/// If the intent carries an asset packet, the leaf that pays each output the packet assigns assets
+/// to must carry an asset packet that assigns the same assets, in the same amounts, to that output
+/// (see [`validate_asset_allocations`]).
+///
 /// The leaves prove nothing unless the tree they come from was checked with
 /// [`validate_vtxo_tx_graph`] against the same `commitment_tx`.
 pub fn validate_batch_outputs(
@@ -147,6 +155,8 @@ pub fn validate_batch_outputs(
 
     let mut used_onchain = HashSet::new();
     let mut used_leaf = HashSet::new();
+    // Where each offchain output of the intent landed: (leaf index, output index in that leaf).
+    let mut placements = HashMap::new();
 
     for (index, output) in intent.proof.unsigned_tx.output.iter().enumerate() {
         // Nothing to pay: a zero-value output, or an `OP_RETURN` such as the asset packet (which is
@@ -189,6 +199,7 @@ pub fn validate_batch_outputs(
             match found {
                 Some(key) => {
                     used_leaf.insert(key);
+                    placements.insert(index, key);
                 }
                 None => {
                     return Err(Error::ad_hoc(format!(
@@ -197,6 +208,89 @@ pub fn validate_batch_outputs(
                         output.value, output.script_pubkey
                     )));
                 }
+            }
+        }
+    }
+
+    validate_asset_allocations(leaves, intent, &placements)
+}
+
+/// Check that the batch keeps the asset allocations of the intent's asset packet.
+///
+/// arkd copies the intent's asset packet into the leaf that pays the intent, keeping its asset IDs,
+/// output indexes and amounts, and replacing the inputs of each group with a reference to the
+/// intent. An output index is then read against the leaf: it must be where the intent output it
+/// named landed (`placements`).
+fn validate_asset_allocations(
+    leaves: &[&Psbt],
+    intent: &Intent,
+    placements: &HashMap<usize, (usize, usize)>,
+) -> Result<(), Error> {
+    let Some(intent_groups) = find_asset_packet(&intent.proof.unsigned_tx)? else {
+        return Ok(());
+    };
+
+    let intent_txid = intent.proof.unsigned_tx.compute_txid();
+    let mut leaf_packets: HashMap<usize, Vec<DecodedAssetGroup>> = HashMap::new();
+
+    for group in intent_groups {
+        let asset_id = group
+            .asset_id
+            .ok_or_else(|| Error::ad_hoc("intent asset packet issues a new asset"))?;
+
+        for expected in group.outputs {
+            let intent_output = expected.output_index as usize;
+            let (leaf_index, leaf_output) = *placements.get(&intent_output).ok_or_else(|| {
+                Error::ad_hoc(format!(
+                    "asset {asset_id} goes to output {intent_output} of the intent, \
+                         which is not an offchain output paid by the VTXO tree"
+                ))
+            })?;
+
+            let leaf_groups = match leaf_packets.entry(leaf_index) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let groups =
+                        find_asset_packet(&leaves[leaf_index].unsigned_tx)?.ok_or_else(|| {
+                            Error::ad_hoc(format!(
+                                "VTXO tree leaf paying output {intent_output} of the intent \
+                                 carries no asset packet"
+                            ))
+                        })?;
+                    entry.insert(groups)
+                }
+            };
+
+            let leaf_group = leaf_groups
+                .iter()
+                .find(|g| g.asset_id == Some(asset_id))
+                .ok_or_else(|| {
+                    Error::ad_hoc(format!(
+                        "asset {asset_id} is missing from the VTXO tree leaf asset packet"
+                    ))
+                })?;
+
+            let from_intent = !leaf_group.inputs.is_empty()
+                && leaf_group.inputs.iter().all(|input| {
+                    matches!(input, DecodedAssetInput::Intent { txid, .. } if *txid == intent_txid)
+                });
+            if !from_intent {
+                return Err(Error::ad_hoc(format!(
+                    "asset {asset_id} in the VTXO tree leaf is not taken from our intent"
+                )));
+            }
+
+            let amount = leaf_group
+                .outputs
+                .iter()
+                .find(|o| o.output_index as usize == leaf_output)
+                .map(|o| o.amount);
+            if amount != Some(expected.amount) {
+                return Err(Error::ad_hoc(format!(
+                    "VTXO tree leaf assigns {amount:?} of asset {asset_id} to output \
+                     {leaf_output}, expected {}",
+                    expected.amount
+                )));
             }
         }
     }
@@ -778,5 +872,189 @@ mod tests {
             .to_string();
 
         assert!(error.contains("offchain output 1"), "{error}");
+    }
+
+    fn asset_id() -> crate::asset::AssetId {
+        crate::asset::AssetId {
+            txid: "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+                .parse()
+                .unwrap(),
+            group_index: 0,
+        }
+    }
+
+    /// The asset packet our intent signs: 500 units of [`asset_id`] to output `vout`.
+    fn intent_packet(vout: u16) -> TxOut {
+        use crate::asset::packet::AssetGroup;
+        use crate::asset::packet::AssetInput;
+        use crate::asset::packet::AssetOutput;
+        use crate::asset::packet::Packet;
+
+        Packet {
+            groups: vec![AssetGroup {
+                asset_id: Some(asset_id()),
+                control_asset: None,
+                metadata: None,
+                inputs: vec![AssetInput {
+                    input_index: 1,
+                    amount: 500,
+                }],
+                outputs: vec![AssetOutput {
+                    output_index: vout,
+                    amount: 500,
+                }],
+            }],
+        }
+        .to_txout()
+    }
+
+    /// The asset packet arkd writes in a leaf: [`asset_id`] taken from the intent `from`, with
+    /// `outputs` as (output index, amount).
+    fn leaf_packet(from: Txid, outputs: &[(u16, u64)]) -> TxOut {
+        use crate::extension::encode_uvarint;
+        use bitcoin::hashes::Hash;
+
+        let reversed = |txid: Txid| {
+            let mut bytes = txid.to_byte_array();
+            bytes.reverse();
+            bytes
+        };
+
+        let asset_id = asset_id();
+        let mut payload = vec![0x01, 0x01];
+        payload.extend_from_slice(&reversed(asset_id.txid));
+        payload.extend_from_slice(&asset_id.group_index.to_le_bytes());
+        payload.extend_from_slice(&[0x01, 0x02]);
+        payload.extend_from_slice(&reversed(from));
+        payload.extend_from_slice(&[0x00, 0x00, 0x00]);
+        encode_uvarint(&mut payload, outputs.len() as u64);
+        for (vout, amount) in outputs {
+            payload.push(0x01);
+            payload.extend_from_slice(&vout.to_le_bytes());
+            encode_uvarint(&mut payload, *amount);
+        }
+
+        crate::extension::packet_txout(0x00, &payload)
+    }
+
+    fn leaf(outputs: Vec<TxOut>) -> Psbt {
+        node(OutPoint::null(), outputs, &[])
+    }
+
+    /// An intent paying 1_000 sats to `vtxo_script(1)` with 500 units of [`asset_id`].
+    fn asset_intent() -> Intent {
+        intent(vec![txout(1_000, vtxo_script(1)), intent_packet(0)], vec![])
+    }
+
+    fn validate_leaf(intent: &Intent, leaf: &Psbt) -> Result<(), Error> {
+        validate_batch_outputs(&batch().commitment, &[leaf], intent)
+    }
+
+    #[test]
+    fn accepts_leaf_keeping_intent_assets() {
+        let intent = asset_intent();
+        let from = intent.proof.unsigned_tx.compute_txid();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            leaf_packet(from, &[(0, 500)]),
+            anchor(),
+        ]);
+
+        validate_leaf(&intent, &leaf).unwrap();
+    }
+
+    #[test]
+    fn rejects_leaf_without_asset_packet() {
+        let intent = asset_intent();
+
+        let leaf = leaf(vec![txout(1_000, vtxo_script(1)), anchor()]);
+
+        let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
+
+        assert!(error.contains("carries no asset packet"), "{error}");
+    }
+
+    #[test]
+    fn rejects_leaf_assigning_less_of_the_asset() {
+        let intent = asset_intent();
+        let from = intent.proof.unsigned_tx.compute_txid();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            leaf_packet(from, &[(0, 499)]),
+            anchor(),
+        ]);
+
+        let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
+
+        assert!(error.contains("expected 500"), "{error}");
+    }
+
+    #[test]
+    fn rejects_leaf_assigning_the_asset_to_another_output() {
+        let intent = asset_intent();
+        let from = intent.proof.unsigned_tx.compute_txid();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            txout(330, vtxo_script(9)),
+            leaf_packet(from, &[(1, 500)]),
+            anchor(),
+        ]);
+
+        let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
+
+        assert!(error.contains("to output 0, expected 500"), "{error}");
+    }
+
+    #[test]
+    fn rejects_leaf_asset_taken_from_another_intent() {
+        let other = intent(vec![txout(2_000, vtxo_script(2))], vec![]);
+        let from = other.proof.unsigned_tx.compute_txid();
+        let intent = asset_intent();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            leaf_packet(from, &[(0, 500)]),
+            anchor(),
+        ]);
+
+        let error = validate_leaf(&intent, &leaf).unwrap_err().to_string();
+
+        assert!(error.contains("not taken from our intent"), "{error}");
+    }
+
+    #[test]
+    fn rejects_asset_index_shifted_by_onchain_output() {
+        // The intent pays onchain first, so the asset goes to its output 1. The leaf holds only
+        // the offchain output, at index 0, but its packet still says output 1.
+        let mut batch = batch();
+        batch
+            .commitment
+            .unsigned_tx
+            .output
+            .push(txout(5_000, vtxo_script(7)));
+        let intent = intent(
+            vec![
+                txout(5_000, vtxo_script(7)),
+                txout(1_000, vtxo_script(1)),
+                intent_packet(1),
+            ],
+            vec![0],
+        );
+        let from = intent.proof.unsigned_tx.compute_txid();
+
+        let leaf = leaf(vec![
+            txout(1_000, vtxo_script(1)),
+            leaf_packet(from, &[(1, 500)]),
+            anchor(),
+        ]);
+
+        let error = validate_batch_outputs(&batch.commitment, &[&leaf], &intent)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("to output 0, expected 500"), "{error}");
     }
 }

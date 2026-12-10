@@ -138,7 +138,7 @@ impl AssetInput {
 }
 
 /// A local asset output referencing a transaction output by index.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetOutput {
     /// Index into the transaction's outputs.
     pub output_index: u16,
@@ -165,6 +165,207 @@ fn encode_metadata(buf: &mut Vec<u8>, metadata: &[(String, String)]) {
         buf.extend_from_slice(key.as_bytes());
         encode_uvarint(buf, value.len() as u64);
         buf.extend_from_slice(value.as_bytes());
+    }
+}
+
+/// An asset group as read back from an encoded packet.
+///
+/// Decoding keeps what says where an asset goes (its ID, inputs and outputs) and skips the control
+/// asset and metadata, which only matter when issuing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedAssetGroup {
+    /// `None` for a fresh issuance.
+    pub asset_id: Option<AssetId>,
+    pub inputs: Vec<DecodedAssetInput>,
+    pub outputs: Vec<AssetOutput>,
+}
+
+/// An asset input as read back from an encoded packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodedAssetInput {
+    /// The asset comes from input `input_index` of the same transaction.
+    Local { input_index: u16, amount: u64 },
+    /// The asset comes from the inputs of the intent `txid`. arkd writes these in batch leaves.
+    Intent {
+        txid: bitcoin::Txid,
+        input_index: u16,
+        amount: u64,
+    },
+}
+
+/// Find and decode the asset packet carried by `tx`, if any.
+pub fn find_asset_packet(
+    tx: &bitcoin::Transaction,
+) -> Result<Option<Vec<DecodedAssetGroup>>, Error> {
+    let payload =
+        crate::extension::find_packet_payload(tx, ASSET_PACKET_TYPE).map_err(Error::ad_hoc)?;
+
+    payload.map(decode_packet).transpose()
+}
+
+/// Decode the payload of an asset packet, as produced by [`Packet::encode`].
+pub fn decode_packet(payload: &[u8]) -> Result<Vec<DecodedAssetGroup>, Error> {
+    let mut reader = Reader {
+        data: payload,
+        offset: 0,
+    };
+
+    let group_count = reader.count()?;
+    let mut groups = Vec::new();
+    for _ in 0..group_count {
+        groups.push(reader.group()?);
+    }
+
+    if reader.offset != payload.len() {
+        return Err(Error::ad_hoc(format!(
+            "asset packet has {} trailing bytes",
+            payload.len() - reader.offset
+        )));
+    }
+
+    Ok(groups)
+}
+
+/// The most entries arkd accepts in any list of an asset packet.
+const MAX_LIST_COUNT: u64 = 1000;
+
+struct Reader<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl Reader<'_> {
+    fn bytes(&mut self, len: usize) -> Result<&[u8], Error> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .filter(|end| *end <= self.data.len())
+            .ok_or_else(|| Error::ad_hoc("truncated asset packet"))?;
+        let bytes = &self.data[self.offset..end];
+        self.offset = end;
+        Ok(bytes)
+    }
+
+    fn byte(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, Error> {
+        let bytes = self.bytes(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn uvarint(&mut self) -> Result<u64, Error> {
+        let mut value = 0_u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.byte()?;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(Error::ad_hoc("asset packet varint overflows"))
+    }
+
+    fn count(&mut self) -> Result<u64, Error> {
+        let count = self.uvarint()?;
+        if count > MAX_LIST_COUNT {
+            return Err(Error::ad_hoc(format!(
+                "asset packet list has {count} entries, at most {MAX_LIST_COUNT} allowed"
+            )));
+        }
+        Ok(count)
+    }
+
+    fn var_bytes(&mut self) -> Result<&[u8], Error> {
+        let len = usize::try_from(self.uvarint()?)
+            .map_err(|_| Error::ad_hoc("asset packet length overflows"))?;
+        self.bytes(len)
+    }
+
+    /// A txid in its canonical display byte order, as [`AssetId::encode`] writes it.
+    fn txid(&mut self) -> Result<bitcoin::Txid, Error> {
+        use bitcoin::hashes::Hash;
+
+        let mut bytes: [u8; 32] = self
+            .bytes(32)?
+            .try_into()
+            .map_err(|_| Error::ad_hoc("truncated asset packet txid"))?;
+        bytes.reverse();
+        Ok(bitcoin::Txid::from_byte_array(bytes))
+    }
+
+    fn asset_id(&mut self) -> Result<AssetId, Error> {
+        let txid = self.txid()?;
+        let group_index = self.u16()?;
+        Ok(AssetId { txid, group_index })
+    }
+
+    fn group(&mut self) -> Result<DecodedAssetGroup, Error> {
+        let presence = self.byte()?;
+
+        let asset_id = if presence & PRESENCE_ASSET_ID != 0 {
+            Some(self.asset_id()?)
+        } else {
+            None
+        };
+
+        if presence & PRESENCE_CONTROL_ASSET != 0 {
+            match self.byte()? {
+                0x01 => {
+                    self.asset_id()?;
+                }
+                0x02 => {
+                    self.u16()?;
+                }
+                other => {
+                    return Err(Error::ad_hoc(format!(
+                        "unknown asset reference type {other}"
+                    )))
+                }
+            }
+        }
+
+        if presence & PRESENCE_METADATA != 0 {
+            for _ in 0..self.count()? {
+                self.var_bytes()?;
+                self.var_bytes()?;
+            }
+        }
+
+        let mut inputs = Vec::new();
+        for _ in 0..self.count()? {
+            let input = match self.byte()? {
+                0x01 => DecodedAssetInput::Local {
+                    input_index: self.u16()?,
+                    amount: self.uvarint()?,
+                },
+                0x02 => DecodedAssetInput::Intent {
+                    txid: self.txid()?,
+                    input_index: self.u16()?,
+                    amount: self.uvarint()?,
+                },
+                other => return Err(Error::ad_hoc(format!("unknown asset input type {other}"))),
+            };
+            inputs.push(input);
+        }
+
+        let mut outputs = Vec::new();
+        for _ in 0..self.count()? {
+            match self.byte()? {
+                0x01 => outputs.push(AssetOutput {
+                    output_index: self.u16()?,
+                    amount: self.uvarint()?,
+                }),
+                other => return Err(Error::ad_hoc(format!("unknown asset output type {other}"))),
+            }
+        }
+
+        Ok(DecodedAssetGroup {
+            asset_id,
+            inputs,
+            outputs,
+        })
     }
 }
 
@@ -369,5 +570,134 @@ mod tests {
             buf.to_lower_hex_string(),
             "58534acb681218c0fda8f6b6ae3b4cb5d8897e7c5fcba5792621c368b3db479c0100"
         );
+    }
+
+    #[test]
+    fn decode_round_trips_encode() {
+        let asset_id = AssetId {
+            txid: "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+                .parse()
+                .unwrap(),
+            group_index: 3,
+        };
+        let packet = Packet {
+            groups: vec![
+                AssetGroup {
+                    asset_id: Some(asset_id),
+                    control_asset: None,
+                    metadata: None,
+                    inputs: vec![AssetInput {
+                        input_index: 1,
+                        amount: 500,
+                    }],
+                    outputs: vec![
+                        AssetOutput {
+                            output_index: 0,
+                            amount: 300,
+                        },
+                        AssetOutput {
+                            output_index: 2,
+                            amount: 200,
+                        },
+                    ],
+                },
+                AssetGroup {
+                    asset_id: None,
+                    control_asset: Some(AssetRef::ById(asset_id)),
+                    metadata: Some(vec![("name".to_string(), "coin".to_string())]),
+                    inputs: vec![],
+                    outputs: vec![AssetOutput {
+                        output_index: 1,
+                        amount: 1_000_000,
+                    }],
+                },
+            ],
+        };
+
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version(3),
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![packet.to_txout()],
+        };
+
+        let decoded = find_asset_packet(&tx).unwrap().unwrap();
+
+        assert_eq!(
+            decoded,
+            vec![
+                DecodedAssetGroup {
+                    asset_id: Some(asset_id),
+                    inputs: vec![DecodedAssetInput::Local {
+                        input_index: 1,
+                        amount: 500,
+                    }],
+                    outputs: vec![
+                        AssetOutput {
+                            output_index: 0,
+                            amount: 300,
+                        },
+                        AssetOutput {
+                            output_index: 2,
+                            amount: 200,
+                        },
+                    ],
+                },
+                DecodedAssetGroup {
+                    asset_id: None,
+                    inputs: vec![],
+                    outputs: vec![AssetOutput {
+                        output_index: 1,
+                        amount: 1_000_000,
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_intent_input() {
+        let txid: bitcoin::Txid =
+            "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+                .parse()
+                .unwrap();
+
+        // One group without ID, one intent input, no outputs.
+        let mut payload = vec![0x01, 0x00, 0x01, 0x02];
+        let mut txid_bytes = bitcoin::hashes::Hash::to_byte_array(txid);
+        txid_bytes.reverse();
+        payload.extend_from_slice(&txid_bytes);
+        payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        let decoded = decode_packet(&payload).unwrap();
+
+        assert_eq!(
+            decoded[0].inputs,
+            vec![DecodedAssetInput::Intent {
+                txid,
+                input_index: 0,
+                amount: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_packet() {
+        let packet = Packet {
+            groups: vec![AssetGroup {
+                asset_id: None,
+                control_asset: None,
+                metadata: None,
+                inputs: vec![],
+                outputs: vec![AssetOutput {
+                    output_index: 0,
+                    amount: 100,
+                }],
+            }],
+        };
+        let encoded = packet.encode();
+
+        assert!(decode_packet(&encoded[..encoded.len() - 1]).is_err());
+        assert!(decode_packet(&[encoded.as_slice(), &[0x00]].concat()).is_err());
     }
 }
