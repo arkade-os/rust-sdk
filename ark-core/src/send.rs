@@ -1021,6 +1021,32 @@ mod tests {
     }
 
     #[test]
+    fn ensure_asset_receivers_above_dust_accepts_asset_receiver_at_exactly_dust() {
+        let server_info = test_server_info();
+        let (_, own_address) = asset_send_input(22, 1_000, vec![]);
+        let asset = Asset {
+            asset_id: AssetId {
+                txid: Txid::from_byte_array([22; 32]),
+                group_index: 0,
+            },
+            amount: 1,
+        };
+        let receiver = |sats| SendReceiver {
+            address: own_address,
+            amount: Amount::from_sat(sats),
+            assets: vec![asset.clone()],
+        };
+
+        ensure_asset_receivers_above_dust(&[receiver(server_info.dust.to_sat())], server_info.dust)
+            .unwrap();
+        ensure_asset_receivers_above_dust(
+            &[receiver(server_info.dust.to_sat() - 1)],
+            server_info.dust,
+        )
+        .unwrap_err();
+    }
+
+    #[test]
     fn build_asset_send_transactions_allows_plain_btc_receiver_below_dust() {
         let server_info = test_server_info();
         let (input, own_address) = asset_send_input(21, 1_000, vec![]);

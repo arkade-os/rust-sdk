@@ -82,6 +82,11 @@ where
     /// # Returns
     ///
     /// The [`Txid`] of the resulting Ark transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a receiver that carries assets has an amount below dust (its output
+    /// would be unspendable and the assets burned), or if the wallet cannot cover the receivers.
     pub async fn send(&self, receivers: Vec<SendReceiver>) -> Result<Txid, Error> {
         // Refuse an asset receiver below dust before selecting coins: its output would be
         // unspendable and the asset burned.
@@ -121,8 +126,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if the selected VTXOs don't have enough BTC value or assets to cover the
-    /// requested receiver amounts.
+    /// Returns an error if a receiver that carries assets has an amount below dust (its output
+    /// would be unspendable and the assets burned), or if the selected VTXOs don't have enough BTC
+    /// value or assets to cover the requested receiver amounts.
     pub async fn send_selection(
         &self,
         vtxo_outpoints: &[OutPoint],
