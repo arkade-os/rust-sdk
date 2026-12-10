@@ -1,0 +1,69 @@
+{
+  "source": "@arkade-os/sdk@0.5.21 instantiate(renew.json)",
+  "renewal_template_id": "5751418553ab6f12f3996981da51436148c81a366f3b2e94deac7d66f51ce4e2",
+  "cases": [
+    {
+      "owner": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "operator": "02e35799157be4b37565bb5afe4d04e6a0fa0a4b6a4f4e48b0d904685d253cdbdb",
+      "exit_delay": 512,
+      "renewal_window": 1800,
+      "max_fee": 1000,
+      "encoded_variables": {
+        "owner": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "exit_delay": "0002",
+        "renewal_window": "0807",
+        "max_fee": "e803"
+      },
+      "tapscripts": [
+        "2008d4b8128ef14d1929f7d1cef633c049b1ab83cdf3196e239b8e211fed5b8192ac",
+        "20c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ad20e35799157be4b37565bb5afe4d04e6a0fa0a4b6a4f4e48b0d904685d253cdbdbac",
+        "020002b27520c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac"
+      ],
+      "renew_arkade_script": "db02080794dc690474797065f86908726567697374657288166f6e636861696e5f6f75747075745f696e6465786573f869025b5d88cd519476cf02e80393cdc9a2695500f7",
+      "renew_leaf": "2008d4b8128ef14d1929f7d1cef633c049b1ab83cdf3196e239b8e211fed5b8192ac",
+      "pk_script": "512044b6e33b1c382ff1f827e25bfcd62df7bef2d2e838075b81ba2c6ee4beebee64"
+    },
+    {
+      "owner": "03c7d3a7a8745bd2089908667f85799d385d2344514061ae37ef53f6f1116f616f",
+      "operator": "02e35799157be4b37565bb5afe4d04e6a0fa0a4b6a4f4e48b0d904685d253cdbdb",
+      "exit_delay": 4194306,
+      "renewal_window": 43200,
+      "max_fee": 0,
+      "encoded_variables": {
+        "owner": "03c7d3a7a8745bd2089908667f85799d385d2344514061ae37ef53f6f1116f616f",
+        "exit_delay": "020040",
+        "renewal_window": "c0a800",
+        "max_fee": ""
+      },
+      "tapscripts": [
+        "20f0c715f3211e70357134e7bf1c1266529c6383b39c06935b3403ea9ebce03399ac",
+        "20c7d3a7a8745bd2089908667f85799d385d2344514061ae37ef53f6f1116f616fad20e35799157be4b37565bb5afe4d04e6a0fa0a4b6a4f4e48b0d904685d253cdbdbac",
+        "03020040b27520c7d3a7a8745bd2089908667f85799d385d2344514061ae37ef53f6f1116f616fac"
+      ],
+      "renew_arkade_script": "db03c0a80094dc690474797065f86908726567697374657288166f6e636861696e5f6f75747075745f696e6465786573f869025b5d88cd519476cf0093cdc9a2695500f7",
+      "renew_leaf": "20f0c715f3211e70357134e7bf1c1266529c6383b39c06935b3403ea9ebce03399ac",
+      "pk_script": "5120d2352d761253dc096a8fce732bea9525e4f3c005fe44689760aea7388b4d5668"
+    },
+    {
+      "owner": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "operator": "03c7d3a7a8745bd2089908667f85799d385d2344514061ae37ef53f6f1116f616f",
+      "exit_delay": 144,
+      "renewal_window": 1,
+      "max_fee": 70000,
+      "encoded_variables": {
+        "owner": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "exit_delay": "9000",
+        "renewal_window": "01",
+        "max_fee": "701101"
+      },
+      "tapscripts": [
+        "202c1b39eb20563b6b8d123b3683f6def112243640c5d90845076823eb56a0f81eac",
+        "2079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ad20c7d3a7a8745bd2089908667f85799d385d2344514061ae37ef53f6f1116f616fac",
+        "029000b2752079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac"
+      ],
+      "renew_arkade_script": "db5194dc690474797065f86908726567697374657288166f6e636861696e5f6f75747075745f696e6465786573f869025b5d88cd519476cf0370110193cdc9a2695500f7",
+      "renew_leaf": "202c1b39eb20563b6b8d123b3683f6def112243640c5d90845076823eb56a0f81eac",
+      "pk_script": "5120a348c83b9ac9a9b520b7625cd7a4e6688cee4015610b262afd1bd1e0acd9d06a"
+    }
+  ]
+}

@@ -91,7 +91,7 @@ jobs:
       # Brings up base + ark (arkd) + emulator. The orchestrator waits for the
       # stack to be ready and self-funds arkd before returning.
       - name: Start regtest stack
-        run: node regtest/regtest.mjs start --env .env.regtest --profile emulator
+        run: node regtest/regtest.mjs start --env .env.regtest --profile emulator,executor
 
       - name: Run Test Binary
         env:

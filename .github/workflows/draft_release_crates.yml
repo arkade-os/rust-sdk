@@ -85,6 +85,7 @@ jobs:
             ark-client
             ark-core
             ark-delegator
+            ark-executor
             ark-fees
             ark-grpc
             ark-rest

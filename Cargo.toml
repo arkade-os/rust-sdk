@@ -4,6 +4,7 @@ members = [
   "ark-client",
   "ark-core",
   "ark-delegator",
+  "ark-executor",
   "ark-grpc",
   "ark-rest",
   "ark-bdk-wallet",

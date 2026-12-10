@@ -19,6 +19,7 @@ This repository contains the Arkade Rust SDK: core types, transport clients, wal
 | [`ark-bdk-wallet`](./ark-bdk-wallet)                   | [`bdk_wallet`](https://crates.io/crates/bdk_wallet)-based implementation of `ark-client` wallet traits. |
 | [`ark-fees`](./ark-fees)                               | CEL-based fee estimation library for Arkade transactions.                                               |
 | [`ark-delegator`](./ark-delegator)                     | REST client for Arkade delegator services.                                                              |
+| [`ark-executor`](./ark-executor)                       | Client for the Arkade Executor and its `DelegatedVtxo` contract, renewed without the owner's key.       |
 | [`ark-script`](./ark-script)                           | Arkade script, taproot, opcode, and key-tweaking helpers.                                               |
 | [`ark-introspector-client`](./ark-introspector-client) | Client for the Arkade introspector service.                                                             |
 
