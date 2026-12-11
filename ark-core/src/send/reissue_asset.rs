@@ -141,6 +141,7 @@ fn create_reissuance_packet(
                 });
 
             transfer.inputs.push(asset::packet::AssetInput {
+                intent_txid: None,
                 input_index: input_index as u16,
                 amount: asset.amount,
             });
@@ -270,6 +271,7 @@ mod tests {
             control_asset: None,
             metadata: None,
             inputs: vec![AssetInput {
+                intent_txid: None,
                 input_index: 0,
                 amount: 5,
             }],
@@ -352,6 +354,7 @@ mod tests {
             control_asset: None,
             metadata: None,
             inputs: vec![AssetInput {
+                intent_txid: None,
                 input_index: 0,
                 amount: 1,
             }],
@@ -367,6 +370,7 @@ mod tests {
             control_asset: None,
             metadata: None,
             inputs: vec![AssetInput {
+                intent_txid: None,
                 input_index: 0,
                 amount: 9,
             }],
@@ -433,6 +437,7 @@ mod tests {
             control_asset: None,
             metadata: None,
             inputs: vec![AssetInput {
+                intent_txid: None,
                 input_index: 0,
                 amount: 7,
             }],
@@ -448,6 +453,7 @@ mod tests {
             control_asset: None,
             metadata: None,
             inputs: vec![AssetInput {
+                intent_txid: None,
                 input_index: 0,
                 amount: 1,
             }],
