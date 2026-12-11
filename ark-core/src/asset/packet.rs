@@ -4,6 +4,7 @@
 //! `pkg/ark-lib/asset`). The packet is embedded in a Bitcoin transaction via an OP_RETURN output.
 
 use crate::asset::AssetId;
+use crate::extension::encode_uvarint;
 use crate::Error;
 use bitcoin::hashes::Hash;
 use bitcoin::Transaction;
@@ -56,12 +57,15 @@ impl Packet {
     /// Decode a packet from its binary representation: the inverse of [`Packet::encode`].
     ///
     /// This reads the structure only and refuses truncated input, trailing bytes, unknown type
-    /// bytes and metadata that is not UTF-8. It does not check the packet's semantics (e.g. that a
-    /// control asset group index exists, or arkd's count limits); arkd does that when it accepts
-    /// a transaction.
+    /// bytes, metadata that is not UTF-8 and lists of more than 1000 entries (arkd's limit). It
+    /// does not check the packet's semantics (e.g. that a control asset group index exists, or
+    /// that an asset is listed once); callers that rely on those must check them.
+    ///
+    /// Every entry read consumes input, so the work done is linear in `bytes.len()`. Callers
+    /// decoding bytes that do not come from a transaction should bound their length.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader(bytes);
-        let groups = (0..r.uvarint()?)
+        let groups = (0..r.count()?)
             .map(|_| AssetGroup::decode(&mut r))
             .collect::<Result<Vec<_>, _>>()?;
         if !r.0.is_empty() {
@@ -181,10 +185,10 @@ impl AssetGroup {
         let metadata = (presence & PRESENCE_METADATA != 0)
             .then(|| decode_metadata(r))
             .transpose()?;
-        let inputs = (0..r.uvarint()?)
+        let inputs = (0..r.count()?)
             .map(|_| AssetInput::decode(r))
             .collect::<Result<Vec<_>, _>>()?;
-        let outputs = (0..r.uvarint()?)
+        let outputs = (0..r.count()?)
             .map(|_| AssetOutput::decode(r))
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -218,7 +222,7 @@ impl AssetInput {
             None => buf.push(ASSET_INPUT_LOCAL),
             Some(txid) => {
                 buf.push(ASSET_INPUT_INTENT);
-                encode_txid(buf, txid);
+                encode_txid(buf, &txid);
             }
         }
         buf.extend_from_slice(&self.input_index.to_le_bytes());
@@ -282,17 +286,20 @@ fn encode_metadata(buf: &mut Vec<u8>, metadata: &[(String, String)]) {
 }
 
 fn decode_metadata(r: &mut Reader) -> Result<Metadata, Error> {
-    (0..r.uvarint()?)
+    (0..r.count()?)
         .map(|_| Ok((r.string()?, r.string()?)))
         .collect()
 }
 
 /// Encode a txid in its canonical display byte order, as arkd does.
-fn encode_txid(buf: &mut Vec<u8>, txid: Txid) {
+fn encode_txid(buf: &mut Vec<u8>, txid: &Txid) {
     let mut bytes = txid.to_byte_array();
     bytes.reverse();
     buf.extend_from_slice(&bytes);
 }
+
+/// The most entries arkd accepts in any list of an asset packet.
+const MAX_LIST_COUNT: u64 = 1000;
 
 /// Reads a packet front to back.
 struct Reader<'a>(&'a [u8]);
@@ -331,6 +338,17 @@ impl<'a> Reader<'a> {
             }
         }
         Err(Error::ad_hoc("asset packet varint overflows a u64"))
+    }
+
+    /// The length of a list, at most [`MAX_LIST_COUNT`] as arkd allows.
+    fn count(&mut self) -> Result<u64, Error> {
+        let count = self.uvarint()?;
+        if count > MAX_LIST_COUNT {
+            return Err(Error::ad_hoc(format!(
+                "asset packet list has {count} entries, at most {MAX_LIST_COUNT} allowed"
+            )));
+        }
+        Ok(count)
     }
 
     /// A txid in its canonical display byte order.
@@ -372,23 +390,6 @@ pub fn add_asset_packet_to_psbt(psbt: &mut bitcoin::Psbt, packet: &Packet) -> Re
         .map_err(Error::ad_hoc)?;
 
     Ok(())
-}
-
-/// Encode a uvarint (LEB128 unsigned variable-length integer).
-///
-/// This matches Go's `binary.PutUvarint` / protobuf unsigned varint encoding.
-fn encode_uvarint(buf: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -679,6 +680,14 @@ mod tests {
 
         tx.output.push(packet.to_txout());
         assert_eq!(Packet::from_tx(&tx).unwrap(), Some(packet));
+
+        // An extension output carrying a corrupt asset packet: an input of unknown type.
+        tx.output.pop();
+        tx.output.push(crate::extension::packet_txout(
+            ASSET_PACKET_TYPE,
+            &Vec::from_hex("01000103000000").unwrap(),
+        ));
+        assert!(Packet::from_tx(&tx).is_err());
     }
 
     #[test]
@@ -706,6 +715,10 @@ mod tests {
             "0104010001ff0000",
             // A group count overflowing a u64.
             "ffffffffffffffffff02",
+            // A group count above arkd's limit of 1000.
+            "e907",
+            // An input count above arkd's limit of 1000.
+            "0100e907",
         ] {
             assert!(
                 Packet::decode(&Vec::from_hex(hex).unwrap()).is_err(),

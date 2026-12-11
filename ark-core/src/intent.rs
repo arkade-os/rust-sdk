@@ -194,6 +194,22 @@ impl Intent {
         Self { proof, message }
     }
 
+    /// The indexes of the proof outputs that the intent asks to be paid onchain. Every other proof
+    /// output that pays something is an offchain output.
+    pub fn onchain_output_indexes(&self) -> &[usize] {
+        match &self.message {
+            IntentMessage::Register {
+                onchain_output_indexes,
+                ..
+            }
+            | IntentMessage::EstimateIntentFee {
+                onchain_output_indexes,
+                ..
+            } => onchain_output_indexes,
+            IntentMessage::Delete { .. } | IntentMessage::GetPendingTx { .. } => &[],
+        }
+    }
+
     pub fn serialize_proof(&self) -> String {
         let base64 = base64::engine::GeneralPurpose::new(
             &base64::alphabet::STANDARD,

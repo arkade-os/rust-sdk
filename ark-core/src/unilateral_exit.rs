@@ -150,6 +150,7 @@ pub fn create_unilateral_exit_transaction<S>(
     to_address: Address,
     to_amount: Amount,
     change_address: Address,
+    fee: Amount,
     onchain_inputs: &[OnChainInput],
     vtxo_inputs: &[VtxoInput],
     sign_fn: S,
@@ -179,16 +180,23 @@ where
         .chain(vtxo_inputs.iter().map(|v| v.witness_utxo.value))
         .sum();
 
-    let change_amount = total_amount.checked_sub(to_amount).ok_or_else(|| {
-        Error::transaction(format!(
-            "cannot cover to_amount ({to_amount}) with total input amount ({total_amount})"
-        ))
-    })?;
+    let change_amount = total_amount
+        .checked_sub(to_amount)
+        .and_then(|remainder| remainder.checked_sub(fee))
+        .ok_or_else(|| {
+            Error::transaction(format!(
+                "cannot cover to_amount ({to_amount}) and fee ({fee}) with total input amount \
+                 ({total_amount})"
+            ))
+        })?;
 
-    if change_amount > Amount::ZERO {
+    // Change below the dust limit would make the transaction non-standard, so it goes to the fee
+    // instead.
+    let change_script_pubkey = change_address.script_pubkey();
+    if change_amount >= change_script_pubkey.minimal_non_dust() {
         output.push(TxOut {
             value: change_amount,
-            script_pubkey: change_address.script_pubkey(),
+            script_pubkey: change_script_pubkey,
         });
     }
 
@@ -630,6 +638,7 @@ mod tests {
             address.clone(),
             Amount::from_sat(9_000),
             address,
+            Amount::ZERO,
             &[],
             &[input],
             |input, msg| {
@@ -641,6 +650,91 @@ mod tests {
         .unwrap();
 
         assert_eq!(tx.input[0].witness.len(), 3);
+    }
+
+    /// A single 10 000 sat VTXO input spendable by `kp` through a CSV leaf, and an address for
+    /// the outputs.
+    fn exit_input(
+        secp: &Secp256k1<secp256k1::All>,
+        kp: &secp256k1::Keypair,
+    ) -> (VtxoInput, Address) {
+        let (pk, _) = kp.x_only_public_key();
+        let sequence = Sequence::from_height(144);
+        let script = crate::script::csv_sig_script(sequence, pk);
+        let spend_info = taproot::TaprootBuilder::new()
+            .add_leaf(0, script.clone())
+            .unwrap()
+            .finalize(secp, pk)
+            .unwrap();
+        let control_block = spend_info
+            .control_block(&(script.clone(), taproot::LeafVersion::TapScript))
+            .unwrap();
+        let script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+        let address = Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap();
+        let input = VtxoInput::new(
+            OutPoint::new(txid(1), 0),
+            sequence,
+            TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey,
+            },
+            (script, control_block),
+        );
+
+        (input, address)
+    }
+
+    #[test]
+    fn exit_transaction_pays_the_fee() {
+        let secp = Secp256k1::new();
+        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+        let (pk, _) = kp.x_only_public_key();
+        let (input, address) = exit_input(&secp, &kp);
+        let sign =
+            |_: &mut psbt::Input, msg| Ok(vec![(secp.sign_schnorr_no_aux_rand(&msg, &kp), pk)]);
+
+        let tx = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(6_000),
+            address.clone(),
+            Amount::from_sat(500),
+            &[],
+            std::slice::from_ref(&input),
+            sign,
+        )
+        .unwrap();
+
+        let outputs: Amount = tx.output.iter().map(|o| o.value).sum();
+        assert_eq!(tx.output.len(), 2);
+        assert_eq!(tx.output[1].value, Amount::from_sat(3_500));
+        assert_eq!(Amount::from_sat(10_000) - outputs, Amount::from_sat(500));
+
+        // Change below dust goes to the fee instead of making the transaction non-standard.
+        let tx = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(9_400),
+            address.clone(),
+            Amount::from_sat(500),
+            &[],
+            std::slice::from_ref(&input),
+            sign,
+        )
+        .unwrap();
+
+        assert_eq!(tx.output.len(), 1);
+        assert_eq!(tx.output[0].value, Amount::from_sat(9_400));
+
+        // The inputs must cover the amount and the fee.
+        let err = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(9_600),
+            address,
+            Amount::from_sat(500),
+            &[],
+            &[input],
+            sign,
+        );
+        assert!(err.is_err());
     }
 
     #[test]

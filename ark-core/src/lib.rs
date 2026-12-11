@@ -8,6 +8,7 @@ use std::time::Duration;
 pub mod arknote;
 pub mod asset;
 pub mod batch;
+pub mod batch_validation;
 pub mod boarding_output;
 pub mod coin_select;
 pub mod contract;
