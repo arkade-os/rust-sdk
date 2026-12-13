@@ -10,9 +10,8 @@
 //! - every output our intent asked for is in the VTXO tree leaves (offchain) or in the commitment
 //!   transaction (onchain), and the leaves keep the assets our intent assigns to those outputs.
 
-use crate::asset::packet::find_asset_packet;
-use crate::asset::packet::DecodedAssetGroup;
-use crate::asset::packet::DecodedAssetInput;
+use crate::asset::packet::AssetGroup;
+use crate::asset::packet::Packet;
 use crate::batch::extract_cosigner_pks_from_vtxo_psbt;
 use crate::conversions::from_musig_xonly;
 use crate::conversions::to_musig_pk;
@@ -226,14 +225,14 @@ fn validate_asset_allocations(
     intent: &Intent,
     placements: &HashMap<usize, (usize, usize)>,
 ) -> Result<(), Error> {
-    let Some(intent_groups) = find_asset_packet(&intent.proof.unsigned_tx)? else {
+    let Some(intent_packet) = Packet::from_tx(&intent.proof.unsigned_tx)? else {
         return Ok(());
     };
 
     let intent_txid = intent.proof.unsigned_tx.compute_txid();
-    let mut leaf_packets: HashMap<usize, Vec<DecodedAssetGroup>> = HashMap::new();
+    let mut leaf_packets: HashMap<usize, Vec<AssetGroup>> = HashMap::new();
 
-    for group in intent_groups {
+    for group in intent_packet.groups {
         let asset_id = group
             .asset_id
             .ok_or_else(|| Error::ad_hoc("intent asset packet issues a new asset"))?;
@@ -250,13 +249,14 @@ fn validate_asset_allocations(
             let leaf_groups = match leaf_packets.entry(leaf_index) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let groups =
-                        find_asset_packet(&leaves[leaf_index].unsigned_tx)?.ok_or_else(|| {
+                    let groups = Packet::from_tx(&leaves[leaf_index].unsigned_tx)?
+                        .ok_or_else(|| {
                             Error::ad_hoc(format!(
                                 "VTXO tree leaf paying output {intent_output} of the intent \
                                  carries no asset packet"
                             ))
-                        })?;
+                        })?
+                        .groups;
                     // One group per asset: with two, a check of the first would say nothing
                     // about what the second assigns.
                     let mut seen = HashSet::new();
@@ -285,9 +285,10 @@ fn validate_asset_allocations(
             // none at all) means the asset was not carried over from ours. The input's index
             // points at the leaf's own input, so only the txid tells us where the asset came from.
             let from_intent = !leaf_group.inputs.is_empty()
-                && leaf_group.inputs.iter().all(|input| {
-                    matches!(input, DecodedAssetInput::Intent { txid, .. } if *txid == intent_txid)
-                });
+                && leaf_group
+                    .inputs
+                    .iter()
+                    .all(|input| input.intent_txid == Some(intent_txid));
             if !from_intent {
                 return Err(Error::ad_hoc(format!(
                     "asset {asset_id} in the VTXO tree leaf is not taken from our intent"
@@ -911,6 +912,7 @@ mod tests {
                 control_asset: None,
                 metadata: None,
                 inputs: vec![AssetInput {
+                    intent_txid: None,
                     input_index: 1,
                     amount: 500,
                 }],

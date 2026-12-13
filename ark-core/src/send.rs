@@ -742,6 +742,7 @@ fn create_send_packet(
                 });
 
             transfer.inputs.push(asset::packet::AssetInput {
+                intent_txid: None,
                 input_index: input_index as u16,
                 amount: asset.amount,
             });
@@ -859,6 +860,7 @@ fn create_burn_packet(
                 });
 
             transfer.inputs.push(asset::packet::AssetInput {
+                intent_txid: None,
                 input_index: input_index as u16,
                 amount: asset.amount,
             });
@@ -1133,6 +1135,7 @@ mod tests {
                 control_asset: None,
                 metadata: None,
                 inputs: vec![AssetInput {
+                    intent_txid: None,
                     input_index: 0,
                     amount: 10,
                 }],
@@ -1182,6 +1185,7 @@ mod tests {
                 control_asset: None,
                 metadata: None,
                 inputs: vec![AssetInput {
+                    intent_txid: None,
                     input_index: 0,
                     amount: 10,
                 }],
@@ -1309,6 +1313,7 @@ mod tests {
                     control_asset: None,
                     metadata: None,
                     inputs: vec![AssetInput {
+                        intent_txid: None,
                         input_index: 0,
                         amount: 10,
                     }],
@@ -1328,6 +1333,7 @@ mod tests {
                     control_asset: None,
                     metadata: None,
                     inputs: vec![AssetInput {
+                        intent_txid: None,
                         input_index: 0,
                         amount: 8,
                     }],
@@ -1394,6 +1400,7 @@ mod tests {
                     control_asset: None,
                     metadata: None,
                     inputs: vec![AssetInput {
+                        intent_txid: None,
                         input_index: 0,
                         amount: 10,
                     }],
@@ -1407,6 +1414,7 @@ mod tests {
                     control_asset: None,
                     metadata: None,
                     inputs: vec![AssetInput {
+                        intent_txid: None,
                         input_index: 0,
                         amount: 4,
                     }],
@@ -1480,6 +1488,7 @@ mod tests {
                 control_asset: None,
                 metadata: None,
                 inputs: vec![AssetInput {
+                    intent_txid: None,
                     input_index: 0,
                     amount: 10,
                 }],
