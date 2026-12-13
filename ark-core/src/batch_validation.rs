@@ -12,9 +12,8 @@
 
 use crate::asset::packet::AssetGroup;
 use crate::asset::packet::Packet;
+use crate::batch::aggregate_cosigner_pk;
 use crate::batch::extract_cosigner_pks_from_vtxo_psbt;
-use crate::conversions::from_musig_xonly;
-use crate::conversions::to_musig_pk;
 use crate::intent::Intent;
 use crate::tree_tx_output_script::TreeTxOutputScript;
 use crate::Error;
@@ -28,7 +27,6 @@ use bitcoin::ScriptBuf;
 use bitcoin::Sequence;
 use bitcoin::TxOut;
 use bitcoin::XOnlyPublicKey;
-use musig::musig;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -385,7 +383,7 @@ fn cosigners_output_script(
     sweep_script: &TreeTxOutputScript,
     tx: &Psbt,
 ) -> Result<ScriptBuf, Error> {
-    let mut cosigner_pks = extract_cosigner_pks_from_vtxo_psbt(tx)?;
+    let cosigner_pks = extract_cosigner_pks_from_vtxo_psbt(tx)?;
     if cosigner_pks.is_empty() {
         return Err(Error::ad_hoc(format!(
             "VTXO tree node {} has no cosigner public keys",
@@ -393,19 +391,10 @@ fn cosigners_output_script(
         )));
     }
 
-    // Same order as when signing, see `sign_batch_tree_tx`.
-    cosigner_pks.sort_by_key(|k| k.serialize());
+    // Sorted the same way as when signing, see `sign_batch_tree_tx`.
+    let agg_pk = aggregate_cosigner_pk(&cosigner_pks)?;
 
-    let cosigner_pks = cosigner_pks
-        .into_iter()
-        .map(to_musig_pk)
-        .collect::<Vec<_>>();
-    let key_agg_cache = musig::KeyAggCache::new(&cosigner_pks.iter().collect::<Vec<_>>());
-    let agg_pk = from_musig_xonly(key_agg_cache.agg_pk());
-
-    let spend_info = sweep_script.sweep_spend_leaf(secp, agg_pk);
-
-    Ok(ScriptBuf::new_p2tr_tweaked(spend_info.output_key()))
+    Ok(sweep_script.script_pubkey(secp, agg_pk))
 }
 
 fn sum_outputs(outputs: &[TxOut]) -> Result<Amount, Error> {

@@ -20,14 +20,17 @@ use bitcoin::XOnlyPublicKey;
 
 /// The script of an _internal_ node of the batch-tree. By internal node we mean a non-leaf node.
 ///
-/// This script allows the Ark server to sweep the entire output after the `vtxo_tree_expiry`
-/// seconds have passed from the time the output was included in a block.
+/// This script allows the Ark server to sweep the entire output once the relative timelock
+/// `vtxo_tree_expiry` (in blocks or in 512-second units) has passed since the output was included
+/// in a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeTxOutputScript {
     script: ScriptBuf,
 }
 
 impl TreeTxOutputScript {
-    /// The output script for a batch expiring after `vtxo_tree_expiry`, swept by `server`.
+    /// The output script for a batch swept by `server` once the relative timelock
+    /// `vtxo_tree_expiry` (blocks or time) has passed.
     pub fn new(vtxo_tree_expiry: bitcoin::Sequence, server: XOnlyPublicKey) -> Self {
         let script = csv_sig_script(vtxo_tree_expiry, server);
 

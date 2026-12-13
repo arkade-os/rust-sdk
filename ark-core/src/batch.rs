@@ -199,13 +199,8 @@ where
 
             let msg = tree_tx_sighash(tx, &batch_tree_tx_map, commitment_tx)?;
 
-            let key_agg_cache = {
-                let cosigner_pks = cosigner_pks
-                    .iter()
-                    .map(|pk| to_musig_pk(*pk))
-                    .collect::<Vec<_>>();
-                musig::KeyAggCache::new(&cosigner_pks.iter().collect::<Vec<_>>())
-            };
+            // The same (sorted) aggregation as when signing, see `sign_batch_tree_tx`.
+            let key_agg_cache = cosigners_key_agg_cache(&cosigner_pks)?;
 
             let (nonce, pub_nonce) = key_agg_cache.nonce_gen_with_uniform_randomness(
                 session_id,
@@ -1220,8 +1215,8 @@ mod tests {
     }
 
     /// A single-node batch tree spending the first output of `commitment_tx`, listing
-    /// `cosigner_pk` as its only cosigner.
-    fn batch_tree(commitment_tx: &Psbt, cosigner_pk: PublicKey) -> TxGraph {
+    /// `cosigner_pks` as its cosigners, in that order.
+    fn batch_tree(commitment_tx: &Psbt, cosigner_pks: &[PublicKey]) -> TxGraph {
         let tx = Transaction {
             version: transaction::Version::TWO,
             lock_time: LockTime::ZERO,
@@ -1240,13 +1235,15 @@ mod tests {
 
         let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
 
-        let mut key = VTXO_COSIGNER_PSBT_KEY.to_vec();
-        key.push(0);
+        for (i, cosigner_pk) in cosigner_pks.iter().enumerate() {
+            let mut key = VTXO_COSIGNER_PSBT_KEY.to_vec();
+            key.push(i as u8);
 
-        psbt.inputs[VTXO_INPUT_INDEX].unknown.insert(
-            psbt::raw::Key { type_value: 0, key },
-            bitcoin::PublicKey::new(cosigner_pk).to_bytes(),
-        );
+            psbt.inputs[VTXO_INPUT_INDEX].unknown.insert(
+                psbt::raw::Key { type_value: 0, key },
+                bitcoin::PublicKey::new(*cosigner_pk).to_bytes(),
+            );
+        }
 
         TxGraph::new(vec![TxGraphChunk {
             txid: None,
@@ -1259,7 +1256,7 @@ mod tests {
     fn pub_nonces(seed: [u8; 32]) -> Vec<[u8; 66]> {
         let own_cosigner_pk = cosigner_kp(1).public_key();
         let commitment_tx = commitment_tx();
-        let batch_tree = batch_tree(&commitment_tx, own_cosigner_pk);
+        let batch_tree = batch_tree(&commitment_tx, &[own_cosigner_pk]);
 
         let mut rng = StdRng::from_seed(seed);
         let nonce_kps =
@@ -1280,39 +1277,70 @@ mod tests {
     /// `TreeTxOutputScript::script_pubkey(aggregate_cosigner_pk(cosigners))`.
     #[test]
     fn tree_signature_verifies_against_the_public_tree_output_script() {
+        assert_tree_signature_verifies(&[cosigner_kp(1)]);
+    }
+
+    /// As above, with the cosigners listed in the PSBT in the reverse of the order they are
+    /// aggregated in, so that nonce generation, signing and the public helpers must all sort them
+    /// the same way.
+    #[test]
+    fn tree_signature_with_two_cosigners_verifies_against_the_public_tree_output_script() {
+        let mut kps = vec![cosigner_kp(1), cosigner_kp(3)];
+        kps.sort_by_key(|kp| std::cmp::Reverse(kp.public_key().serialize()));
+
+        assert_tree_signature_verifies(&kps);
+    }
+
+    fn assert_tree_signature_verifies(cosigner_kps: &[Keypair]) {
         let secp = Secp256k1::new();
-        let own_kp = cosigner_kp(1);
         let server_pk = cosigner_kp(2).x_only_public_key().0;
         let expiry = Sequence::from_height(144);
         let commitment_tx = commitment_tx();
-        let graph = batch_tree(&commitment_tx, own_kp.public_key());
+        let psbt_order = cosigner_kps
+            .iter()
+            .map(|kp| kp.public_key())
+            .collect::<Vec<_>>();
+        let graph = batch_tree(&commitment_tx, &psbt_order);
         let tree_tx = graph.root();
         let tree_txid = tree_tx.unsigned_tx.compute_txid();
 
         let cosigner_pks = extract_cosigner_pks_from_vtxo_psbt(tree_tx).unwrap();
-        assert_eq!(cosigner_pks, vec![own_kp.public_key()]);
+        assert_eq!(cosigner_pks, psbt_order);
         let script_pubkey = TreeTxOutputScript::new(expiry, server_pk)
             .script_pubkey(&secp, aggregate_cosigner_pk(&cosigner_pks).unwrap());
 
         let mut rng = StdRng::from_seed([3; 32]);
-        let mut nonce_kps =
-            generate_nonce_tree(&mut rng, &graph, own_kp.public_key(), &commitment_tx).unwrap();
-        let pub_nonce = nonce_kps.0[&tree_txid].1;
-        let agg_nonce = musig::AggregatedNonce::new(&[&pub_nonce]);
-        let partial_sig = sign_batch_tree_tx(
-            tree_txid,
-            expiry,
-            server_pk,
-            &own_kp,
-            agg_nonce,
-            &graph,
-            &commitment_tx,
-            &mut nonce_kps,
-        )
-        .unwrap()
-        .0[&tree_txid];
+        let mut nonce_kps = cosigner_kps
+            .iter()
+            .map(|kp| {
+                generate_nonce_tree(&mut rng, &graph, kp.public_key(), &commitment_tx).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let pub_nonces = nonce_kps
+            .iter()
+            .map(|nonces| nonces.0[&tree_txid].1)
+            .collect::<Vec<_>>();
+        let agg_nonce = musig::AggregatedNonce::new(&pub_nonces.iter().collect::<Vec<_>>());
+        let partial_sigs = cosigner_kps
+            .iter()
+            .zip(nonce_kps.iter_mut())
+            .map(|(kp, nonces)| {
+                sign_batch_tree_tx(
+                    tree_txid,
+                    expiry,
+                    server_pk,
+                    kp,
+                    agg_nonce,
+                    &graph,
+                    &commitment_tx,
+                    nonces,
+                )
+                .unwrap()
+                .0[&tree_txid]
+            })
+            .collect::<Vec<_>>();
 
-        // Aggregate the (single) partial signature, as the server does.
+        // Aggregate the partial signatures, as the server does.
         let mut key_agg_cache = cosigners_key_agg_cache(&cosigner_pks).unwrap();
         let tweak = TreeTxOutputScript::new(expiry, server_pk)
             .sweep_spend_leaf(&secp, from_musig_xonly(key_agg_cache.agg_pk()))
@@ -1324,7 +1352,7 @@ mod tests {
             .unwrap();
         let msg = tree_tx_sighash(tree_tx, &graph.as_map(), &commitment_tx).unwrap();
         let sig = musig::Session::new(&key_agg_cache, agg_nonce, &msg)
-            .partial_sig_agg(&[&partial_sig])
+            .partial_sig_agg(&partial_sigs.iter().collect::<Vec<_>>())
             .assume_valid();
 
         let output_key =
