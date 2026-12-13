@@ -70,6 +70,7 @@ mod batch;
 mod coin_select;
 mod contract_spend;
 mod fee_estimation;
+mod fee_rate;
 mod migration;
 mod send_vtxo;
 mod unilateral_exit;
@@ -92,6 +93,9 @@ pub use contract::SqliteContractStore;
 pub use contract_spend::ContractSpendOptions;
 pub use contract_spend::ExternalSigner;
 pub use error::Error;
+pub use fee_rate::clamp_provider_fee_rate;
+pub use fee_rate::MAX_PROVIDER_FEE_RATE;
+pub use fee_rate::MIN_PROVIDER_FEE_RATE;
 pub use key_provider::Bip32KeyProvider;
 pub use key_provider::DiscoverableKeyProvider;
 pub use key_provider::KeyProvider;
@@ -587,6 +591,9 @@ pub trait Blockchain {
 
     fn broadcast(&self, tx: &Transaction) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// The fee rate to use for on-chain transactions, in sat/vB.
+    ///
+    /// The client bounds this value with [`clamp_provider_fee_rate`] before using it.
     fn get_fee_rate(&self) -> impl Future<Output = Result<f64, Error>> + Send;
 
     fn broadcast_package(
@@ -2128,11 +2135,21 @@ where
         &self.inner.blockchain
     }
 
-    /// Use the P2A output of a transaction to bump its transaction fee with a child transaction.
-    pub async fn bump_tx(&self, parent: &Transaction) -> Result<Transaction, Error> {
+    /// The provider's fee rate, in sat/vB, bounded by [`clamp_provider_fee_rate`].
+    ///
+    /// Take the provider's fee rate through this method only, so that no caller can skip the
+    /// bounds.
+    async fn provider_fee_rate(&self) -> Result<f64, Error> {
         let fee_rate = timeout_op(self.inner.timeout, self.blockchain().get_fee_rate())
             .await
             .context("Failed to retrieve fee rate")??;
+
+        clamp_provider_fee_rate(fee_rate)
+    }
+
+    /// Use the P2A output of a transaction to bump its transaction fee with a child transaction.
+    pub async fn bump_tx(&self, parent: &Transaction) -> Result<Transaction, Error> {
+        let fee_rate = self.provider_fee_rate().await?;
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 
@@ -2691,6 +2708,41 @@ mod digest_guard_tests {
     }
 
     #[tokio::test]
+    async fn send_refuses_asset_receiver_below_dust_before_selecting_coins() {
+        install_crypto_provider();
+
+        let mock = MockArkServer::default();
+        let state = mock.state.clone();
+        let client = connect_test_client(mock).await;
+
+        let dust = client.dust().await.unwrap();
+        let (address, _) = client.get_offchain_address().await.unwrap();
+        let receiver = ark_core::send::SendReceiver {
+            address,
+            amount: dust - Amount::ONE_SAT,
+            assets: vec![ark_core::Asset {
+                asset_id: AssetId {
+                    txid: bitcoin::hashes::Hash::from_byte_array([7; 32]),
+                    group_index: 0,
+                },
+                amount: 1,
+            }],
+        };
+
+        let err = client.send(vec![receiver.clone()]).await.unwrap_err();
+        assert!(err.to_string().contains("below dust"), "{err}");
+
+        let err = client
+            .send_selection(&[OutPoint::null()], vec![receiver])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("below dust"), "{err}");
+
+        // Refused before coin selection asked the server for VTXOs.
+        assert_eq!(state.list_vtxos_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn server_info_uses_fresh_cache_without_refetching() {
         install_crypto_provider();
 
@@ -2746,6 +2798,30 @@ mod digest_guard_tests {
             err.contains("checkpoint exit delay rejected"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_on_chain_rejects_a_fee_rate_that_pays_no_fee() {
+        install_crypto_provider();
+
+        let client = connect_test_client(MockArkServer::default()).await;
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[2; 32]).unwrap());
+        let to_address =
+            Address::p2tr(&secp, keypair.x_only_public_key().0, None, Network::Regtest);
+
+        for fee_rate in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let err = client
+                .create_send_on_chain_transaction_inner(
+                    to_address.clone(),
+                    Amount::from_sat(10_000),
+                    fee_rate,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid fee rate"), "unexpected error: {err}");
+        }
     }
 
     #[tokio::test]

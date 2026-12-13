@@ -26,6 +26,9 @@ use bitcoin::TxOut;
 use bitcoin::Txid;
 use std::collections::HashSet;
 
+/// How many times [`Client::send_on_chain`] rebuilds its transaction to settle on a fee.
+const MAX_FEE_ROUNDS: usize = 5;
+
 // TODO: We should not _need_ to connect to the Ark server to perform unilateral exit. Currently we
 // do talk to the Ark server for simplicity.
 impl<B, W> Client<B, W>
@@ -227,13 +230,17 @@ where
     ///
     /// To be able to spend a VTXO, the VTXO itself must be published on-chain (via something like
     /// `unilateral_off_board`), and then we must wait for the exit delay to pass.
+    ///
+    /// The transaction pays `fee_rate`, in sat/vB. [`Blockchain::get_fee_rate`] gives the
+    /// backend's estimate.
     pub async fn send_on_chain(
         &self,
         to_address: Address,
         to_amount: Amount,
+        fee_rate: f64,
     ) -> Result<Txid, Error> {
         let (tx, _) = self
-            .create_send_on_chain_transaction_inner(to_address, to_amount)
+            .create_send_on_chain_transaction_inner(to_address, to_amount, fee_rate)
             .await?;
 
         let txid = tx.compute_txid();
@@ -257,8 +264,9 @@ where
         &self,
         to_address: Address,
         to_amount: Amount,
+        fee_rate: f64,
     ) -> Result<(Transaction, Vec<TxOut>), Error> {
-        self.create_send_on_chain_transaction_inner(to_address, to_amount)
+        self.create_send_on_chain_transaction_inner(to_address, to_amount, fee_rate)
             .await
     }
 
@@ -266,7 +274,14 @@ where
         &self,
         to_address: Address,
         to_amount: Amount,
+        fee_rate: f64,
     ) -> Result<(Transaction, Vec<TxOut>), Error> {
+        // A transaction without a fee doesn't relay, so a zero fee rate is as invalid as a negative
+        // one.
+        if !fee_rate.is_finite() || fee_rate <= 0.0 {
+            return Err(Error::ad_hoc(format!("invalid fee rate {fee_rate} sat/vB")));
+        }
+
         let dust = self.server_info().await?.dust;
         if to_amount < dust {
             return Err(Error::ad_hoc(format!(
@@ -274,11 +289,6 @@ where
                 dust,
             )));
         }
-
-        // TODO: Do not use an arbitrary fee.
-        let fee = Amount::from_sat(1_000);
-
-        let (onchain_inputs, vtxo_inputs) = coin_select_for_onchain(self, to_amount + fee).await?;
 
         let change_address = self.inner.wallet.get_onchain_address()?;
 
@@ -298,26 +308,75 @@ where
             Ok(res)
         };
 
-        let tx = create_unilateral_exit_transaction(
-            to_address,
-            to_amount,
-            change_address,
-            &onchain_inputs,
-            &vtxo_inputs,
-            sign,
-        )
-        .map_err(Error::from)?;
+        let fee_for =
+            |tx: &Transaction| Amount::from_sat((tx.vsize() as f64 * fee_rate).ceil() as u64);
 
-        let prevouts = onchain_inputs
-            .iter()
-            .map(unilateral_exit::OnChainInput::previous_output)
-            .chain(
-                vtxo_inputs
-                    .iter()
-                    .map(unilateral_exit::VtxoInput::previous_output),
-            )
-            .collect();
+        // The fee depends on the selected inputs and coin selection depends on the fee. Start
+        // without a fee, measure the signed transaction and retry with the fee it needs. Schnorr
+        // signatures have a fixed size, so this settles within a few rounds.
+        let mut fee = Amount::ZERO;
+        for _ in 0..MAX_FEE_ROUNDS {
+            let target = to_amount.checked_add(fee).ok_or_else(|| {
+                Error::ad_hoc(format!("amount {to_amount} plus fee {fee} overflows"))
+            })?;
+            let (onchain_inputs, vtxo_inputs) = coin_select_for_onchain(self, target).await?;
 
-        Ok((tx, prevouts))
+            let prevouts = onchain_inputs
+                .iter()
+                .map(unilateral_exit::OnChainInput::previous_output)
+                .chain(
+                    vtxo_inputs
+                        .iter()
+                        .map(unilateral_exit::VtxoInput::previous_output),
+                )
+                .collect::<Vec<_>>();
+
+            let total_in = prevouts.iter().map(|o| o.value).sum::<Amount>();
+            let leftover = total_in.checked_sub(to_amount).ok_or_else(|| {
+                Error::ad_hoc(format!("selected inputs do not cover amount {to_amount}"))
+            })?;
+
+            let build = |fee| {
+                create_unilateral_exit_transaction(
+                    to_address.clone(),
+                    to_amount,
+                    change_address.clone(),
+                    fee,
+                    &onchain_inputs,
+                    &vtxo_inputs,
+                    sign,
+                )
+                .map_err(Error::from)
+            };
+            // What the transaction actually pays. Dropping dust change hands it to the miner, so
+            // this can be more than the fee passed to `build`.
+            let paid = |tx: &Transaction| {
+                let total_out = tx.output.iter().map(|o| o.value).sum::<Amount>();
+                total_in.checked_sub(total_out).unwrap_or(Amount::ZERO)
+            };
+
+            let tx = build(fee)?;
+            let needed_fee = fee_for(&tx);
+            if paid(&tx) >= needed_fee {
+                return Ok((tx, prevouts));
+            }
+
+            // Retry with the same inputs before selecting more. If the leftover can pay for the
+            // transaction with change, pay exactly that fee. Otherwise drop the change output: the
+            // transaction is smaller, so the leftover may still cover its fee.
+            let retry_fee = needed_fee.min(leftover);
+            let tx = build(retry_fee)?;
+            if paid(&tx) >= fee_for(&tx) {
+                return Ok((tx, prevouts));
+            }
+
+            // Sized for a transaction with change. If the next one drops its change, this
+            // over-selects slightly; the excess returns as change or, if dust, goes to the miner.
+            fee = needed_fee;
+        }
+
+        Err(Error::ad_hoc(format!(
+            "failed to settle on a fee for the on-chain send after {MAX_FEE_ROUNDS} rounds"
+        )))
     }
 }

@@ -913,6 +913,7 @@ pub fn create_asset_preservation_packet(
                 .find(|group| group.asset_id == Some(asset.asset_id))
             {
                 group.inputs.push(packet::AssetInput {
+                    intent_txid: None,
                     input_index: input_index as u16 + INTENT_PROOF_FAKE_INPUT_INDEX_OFFSET,
                     amount: asset.amount,
                 });
@@ -941,6 +942,7 @@ pub fn create_asset_preservation_packet(
                     control_asset: None,
                     metadata: None,
                     inputs: vec![packet::AssetInput {
+                        intent_txid: None,
                         input_index: input_index as u16 + INTENT_PROOF_FAKE_INPUT_INDEX_OFFSET,
                         amount: asset.amount,
                     }],

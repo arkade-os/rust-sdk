@@ -660,11 +660,17 @@ pub async fn e2e_contract_claimed_vtxo_unilateral_exit() {
     wait_until_balance!(&f.bob, confirmed: Amount::ZERO, pre_confirmed: Amount::ZERO);
 
     f.skip_exit_delay(&f.bob).await;
+    // Send all but `EXIT_FEE`, which leaves room for the miner fee. The fee paid follows
+    // `SEND_FEE_RATE`; anything above it comes back as change.
     let (tx, prevouts) = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match f
                 .bob
-                .create_send_on_chain_transaction(onchain_address(), VHTLC_AMOUNT - EXIT_FEE)
+                .create_send_on_chain_transaction(
+                    onchain_address(),
+                    VHTLC_AMOUNT - EXIT_FEE,
+                    SEND_FEE_RATE,
+                )
                 .await
             {
                 Ok(result) => return result,
@@ -681,6 +687,13 @@ pub async fn e2e_contract_claimed_vtxo_unilateral_exit() {
     assert_eq!(
         prevouts[0].script_pubkey,
         f.receiver_payout.to_p2tr_script_pubkey()
+    );
+    let fee = prevouts.iter().map(|o| o.value).sum::<Amount>()
+        - tx.output.iter().map(|o| o.value).sum::<Amount>();
+    assert!(
+        fee.to_sat() as f64 >= tx.vsize() as f64 * SEND_FEE_RATE,
+        "fee {fee} below {SEND_FEE_RATE} sat/vB for {} vB",
+        tx.vsize()
     );
     verify_consensus(&tx, &prevouts);
 }
@@ -1018,6 +1031,9 @@ async fn wait_for_vtxo(
 }
 
 const EXIT_FEE: Amount = Amount::from_sat(1_000);
+/// Fee rate of the on-chain send after a unilateral exit, in sat/vB. It differs from the test
+/// backend's 1 sat/vB so the test shows the requested rate is used.
+const SEND_FEE_RATE: f64 = 2.0;
 
 fn onchain_address() -> bitcoin::Address {
     bitcoin::Address::<NetworkUnchecked>::from_str("bcrt1q8df4sx3hz63tq44ve3q6tr4qz0q30usk5sntpt")

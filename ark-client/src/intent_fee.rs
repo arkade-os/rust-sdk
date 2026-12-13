@@ -385,6 +385,18 @@ fn max_amount_after_fee(
     Ok(Amount::from_sat(lo))
 }
 
+/// The most a delegator may charge, in percent of the amount delegated to it.
+///
+/// The fee comes from the delegator's own info endpoint, so without a cap a malicious delegator
+/// could take almost the whole group.
+pub(crate) const MAX_DELEGATOR_FEE_PERCENT: u64 = 10;
+
+/// Whether `delegator_fee` is at most [`MAX_DELEGATOR_FEE_PERCENT`] of `delegated`.
+pub(crate) fn delegator_fee_within_cap(delegator_fee: Amount, delegated: Amount) -> bool {
+    u128::from(delegator_fee.to_sat()) * 100
+        <= u128::from(delegated.to_sat()) * u128::from(MAX_DELEGATOR_FEE_PERCENT)
+}
+
 /// Price a delegation group whose intent becomes valid at `valid_at`.
 ///
 /// A delegation intent has no expiry, so the delegator may register it at any point from
@@ -471,6 +483,15 @@ fn price_delegation_at(
         return Ok(None);
     }
     let total_amount = inputs.net_total();
+
+    let delegated = total_amount + inputs.total_fee();
+    if !delegator_fee_within_cap(delegator_fee, delegated) {
+        tracing::warn!(
+            %delegated, %delegator_fee,
+            "Delegator fee is above {MAX_DELEGATOR_FEE_PERCENT}% of the delegated amount, skipping"
+        );
+        return Ok(None);
+    }
 
     let output_fee = |amount: Amount, script: &str| {
         estimator
@@ -1097,10 +1118,68 @@ mod tests {
 
         // The delegator fee eats the whole group.
         assert!(priced(2_000).is_none());
-        // What is left after the delegator is below dust.
-        assert!(priced(1_800).is_none());
         // Enough left to renew.
-        assert!(priced(1_000).is_some());
+        assert!(priced(200).is_some());
+
+        let priced = |delegator_fee: u64| {
+            price_delegation(
+                &estimator,
+                vec![(intent_input(1, 360), old_vtxo_params(360, at))],
+                Amount::from_sat(delegator_fee),
+                "",
+                "",
+                Amount::from_sat(330),
+                at,
+            )
+            .unwrap()
+        };
+
+        // 360 - 30 - 1 (1% on the fee output) leaves 329, below dust.
+        assert!(priced(30).is_none());
+        assert!(priced(0).is_some());
+    }
+
+    #[test]
+    fn delegator_fee_cap_is_ten_percent() {
+        let delegated = Amount::from_sat(10_000);
+
+        assert!(delegator_fee_within_cap(Amount::ZERO, delegated));
+        assert!(delegator_fee_within_cap(Amount::from_sat(1_000), delegated));
+        assert!(!delegator_fee_within_cap(
+            Amount::from_sat(1_001),
+            delegated
+        ));
+        assert!(!delegator_fee_within_cap(Amount::from_sat(1), Amount::ZERO));
+    }
+
+    #[test]
+    fn delegation_refuses_a_delegator_fee_above_the_cap() {
+        let at = 1_800_000_000;
+        // No intent fees, so only the cap decides.
+        let estimator = estimator(ark_fees::Config::default());
+
+        let priced = |delegator_fee: u64| {
+            price_delegation(
+                &estimator,
+                vec![
+                    (intent_input(1, 6_000), old_vtxo_params(6_000, at)),
+                    (intent_input(2, 4_000), old_vtxo_params(4_000, at)),
+                ],
+                Amount::from_sat(delegator_fee),
+                "",
+                "",
+                Amount::from_sat(330),
+                at,
+            )
+            .unwrap()
+        };
+
+        // Exactly 10% of the 10_000 delegated is accepted and never more is paid.
+        let (_, renewed) = priced(1_000).unwrap();
+        assert_eq!(renewed, Amount::from_sat(9_000));
+        // One sat above the cap is refused, though the group could easily pay it.
+        assert!(priced(1_001).is_none());
+        assert!(priced(9_000).is_none());
     }
 
     #[test]
