@@ -199,13 +199,8 @@ where
 
             let msg = tree_tx_sighash(tx, &batch_tree_tx_map, commitment_tx)?;
 
-            let key_agg_cache = {
-                let cosigner_pks = cosigner_pks
-                    .iter()
-                    .map(|pk| to_musig_pk(*pk))
-                    .collect::<Vec<_>>();
-                musig::KeyAggCache::new(&cosigner_pks.iter().collect::<Vec<_>>())
-            };
+            // The same (sorted) aggregation as when signing, see `sign_batch_tree_tx`.
+            let key_agg_cache = cosigners_key_agg_cache(&cosigner_pks)?;
 
             let (nonce, pub_nonce) = key_agg_cache.nonce_gen_with_uniform_randomness(
                 session_id,
@@ -311,8 +306,7 @@ pub fn sign_batch_tree_tx(
         .get(&tree_txid)
         .ok_or_else(|| Error::ad_hoc(format!("TXID {tree_txid} not found in batch-tree map")))?;
 
-    let mut cosigner_pks = extract_cosigner_pks_from_vtxo_psbt(psbt)?;
-    cosigner_pks.sort_by_key(|k| k.serialize());
+    let cosigner_pks = extract_cosigner_pks_from_vtxo_psbt(psbt)?;
 
     if !cosigner_pks.contains(&own_cosigner_pk) {
         return Err(Error::ad_hoc(
@@ -322,13 +316,7 @@ pub fn sign_batch_tree_tx(
 
     tracing::debug!(%tree_txid, "Generating partial signature");
 
-    let mut key_agg_cache = {
-        let cosigner_pks = cosigner_pks
-            .iter()
-            .map(|pk| to_musig_pk(*pk))
-            .collect::<Vec<_>>();
-        musig::KeyAggCache::new(&cosigner_pks.iter().collect::<Vec<_>>())
-    };
+    let mut key_agg_cache = cosigners_key_agg_cache(&cosigner_pks)?;
 
     let sweep_tap_tree =
         internal_node_script.sweep_spend_leaf(&secp, from_musig_xonly(key_agg_cache.agg_pk()));
@@ -651,8 +639,16 @@ fn derive_vtxo_connector_map(
     Ok(map)
 }
 
-pub(crate) fn extract_cosigner_pks_from_vtxo_psbt(psbt: &Psbt) -> Result<Vec<PublicKey>, Error> {
-    let vtxo_input = &psbt.inputs[VTXO_INPUT_INDEX];
+/// The cosigner public keys listed on the input of a batch tree transaction (the unknown fields
+/// keyed with [`VTXO_COSIGNER_PSBT_KEY`]), in the order the PSBT stores them.
+///
+/// These are the keys whose MuSig2 aggregate (see [`aggregate_cosigner_pk`]) must lock the output
+/// the transaction spends.
+pub fn extract_cosigner_pks_from_vtxo_psbt(psbt: &Psbt) -> Result<Vec<PublicKey>, Error> {
+    let vtxo_input = psbt
+        .inputs
+        .get(VTXO_INPUT_INDEX)
+        .ok_or_else(|| Error::ad_hoc("batch tree PSBT has no input"))?;
 
     let mut cosigner_pks = Vec::new();
     for (key, pk) in vtxo_input.unknown.iter() {
@@ -666,6 +662,37 @@ pub(crate) fn extract_cosigner_pks_from_vtxo_psbt(psbt: &Psbt) -> Result<Vec<Pub
         }
     }
     Ok(cosigner_pks)
+}
+
+/// The untweaked MuSig2 aggregate key of the cosigners of a batch tree transaction.
+///
+/// The keys are sorted first, as when signing in [`sign_batch_tree_tx`], so their order does not
+/// matter. The output the transaction spends must pay
+/// [`TreeTxOutputScript::script_pubkey`](crate::tree_tx_output_script::TreeTxOutputScript::script_pubkey)
+/// for this key.
+///
+/// Fails if `cosigner_pks` is empty.
+pub fn aggregate_cosigner_pk(cosigner_pks: &[PublicKey]) -> Result<XOnlyPublicKey, Error> {
+    let key_agg_cache = cosigners_key_agg_cache(cosigner_pks)?;
+
+    Ok(from_musig_xonly(key_agg_cache.agg_pk()))
+}
+
+/// The MuSig2 key aggregation of `cosigner_pks`, sorted.
+fn cosigners_key_agg_cache(cosigner_pks: &[PublicKey]) -> Result<musig::KeyAggCache, Error> {
+    if cosigner_pks.is_empty() {
+        return Err(Error::ad_hoc("no cosigner public keys to aggregate"));
+    }
+
+    let mut cosigner_pks = cosigner_pks
+        .iter()
+        .map(|pk| to_musig_pk(*pk))
+        .collect::<Vec<_>>();
+    cosigner_pks.sort_by_key(|k| k.serialize());
+
+    Ok(musig::KeyAggCache::new(
+        &cosigner_pks.iter().collect::<Vec<_>>(),
+    ))
 }
 
 /// A delegate contains all the information necessary for another party to settle VTXOs on behalf of
@@ -1188,8 +1215,8 @@ mod tests {
     }
 
     /// A single-node batch tree spending the first output of `commitment_tx`, listing
-    /// `cosigner_pk` as its only cosigner.
-    fn batch_tree(commitment_tx: &Psbt, cosigner_pk: PublicKey) -> TxGraph {
+    /// `cosigner_pks` as its cosigners, in that order.
+    fn batch_tree(commitment_tx: &Psbt, cosigner_pks: &[PublicKey]) -> TxGraph {
         let tx = Transaction {
             version: transaction::Version::TWO,
             lock_time: LockTime::ZERO,
@@ -1208,13 +1235,15 @@ mod tests {
 
         let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
 
-        let mut key = VTXO_COSIGNER_PSBT_KEY.to_vec();
-        key.push(0);
+        for (i, cosigner_pk) in cosigner_pks.iter().enumerate() {
+            let mut key = VTXO_COSIGNER_PSBT_KEY.to_vec();
+            key.push(i as u8);
 
-        psbt.inputs[VTXO_INPUT_INDEX].unknown.insert(
-            psbt::raw::Key { type_value: 0, key },
-            bitcoin::PublicKey::new(cosigner_pk).to_bytes(),
-        );
+            psbt.inputs[VTXO_INPUT_INDEX].unknown.insert(
+                psbt::raw::Key { type_value: 0, key },
+                bitcoin::PublicKey::new(*cosigner_pk).to_bytes(),
+            );
+        }
 
         TxGraph::new(vec![TxGraphChunk {
             txid: None,
@@ -1227,7 +1256,7 @@ mod tests {
     fn pub_nonces(seed: [u8; 32]) -> Vec<[u8; 66]> {
         let own_cosigner_pk = cosigner_kp(1).public_key();
         let commitment_tx = commitment_tx();
-        let batch_tree = batch_tree(&commitment_tx, own_cosigner_pk);
+        let batch_tree = batch_tree(&commitment_tx, &[own_cosigner_pk]);
 
         let mut rng = StdRng::from_seed(seed);
         let nonce_kps =
@@ -1241,6 +1270,111 @@ mod tests {
         nonces.sort();
 
         nonces
+    }
+
+    /// What a cosigner computes with the public helpers to check a batch tree must be the key it
+    /// then signs for: a signature from the signing flow verifies against the output key of
+    /// `TreeTxOutputScript::script_pubkey(aggregate_cosigner_pk(cosigners))`.
+    #[test]
+    fn tree_signature_verifies_against_the_public_tree_output_script() {
+        assert_tree_signature_verifies(&[cosigner_kp(1)]);
+    }
+
+    /// As above, with the cosigners listed in the PSBT in the reverse of the order they are
+    /// aggregated in, so that nonce generation, signing and the public helpers must all sort them
+    /// the same way.
+    #[test]
+    fn tree_signature_with_two_cosigners_verifies_against_the_public_tree_output_script() {
+        let mut kps = vec![cosigner_kp(1), cosigner_kp(3)];
+        kps.sort_by_key(|kp| std::cmp::Reverse(kp.public_key().serialize()));
+
+        assert_tree_signature_verifies(&kps);
+    }
+
+    fn assert_tree_signature_verifies(cosigner_kps: &[Keypair]) {
+        let secp = Secp256k1::new();
+        let server_pk = cosigner_kp(2).x_only_public_key().0;
+        let expiry = Sequence::from_height(144);
+        let commitment_tx = commitment_tx();
+        let psbt_order = cosigner_kps
+            .iter()
+            .map(|kp| kp.public_key())
+            .collect::<Vec<_>>();
+        let graph = batch_tree(&commitment_tx, &psbt_order);
+        let tree_tx = graph.root();
+        let tree_txid = tree_tx.unsigned_tx.compute_txid();
+
+        let cosigner_pks = extract_cosigner_pks_from_vtxo_psbt(tree_tx).unwrap();
+        assert_eq!(cosigner_pks, psbt_order);
+        let script_pubkey = TreeTxOutputScript::new(expiry, server_pk)
+            .script_pubkey(&secp, aggregate_cosigner_pk(&cosigner_pks).unwrap());
+
+        let mut rng = StdRng::from_seed([3; 32]);
+        let mut nonce_kps = cosigner_kps
+            .iter()
+            .map(|kp| {
+                generate_nonce_tree(&mut rng, &graph, kp.public_key(), &commitment_tx).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let pub_nonces = nonce_kps
+            .iter()
+            .map(|nonces| nonces.0[&tree_txid].1)
+            .collect::<Vec<_>>();
+        let agg_nonce = musig::AggregatedNonce::new(&pub_nonces.iter().collect::<Vec<_>>());
+        let partial_sigs = cosigner_kps
+            .iter()
+            .zip(nonce_kps.iter_mut())
+            .map(|(kp, nonces)| {
+                sign_batch_tree_tx(
+                    tree_txid,
+                    expiry,
+                    server_pk,
+                    kp,
+                    agg_nonce,
+                    &graph,
+                    &commitment_tx,
+                    nonces,
+                )
+                .unwrap()
+                .0[&tree_txid]
+            })
+            .collect::<Vec<_>>();
+
+        // Aggregate the partial signatures, as the server does.
+        let mut key_agg_cache = cosigners_key_agg_cache(&cosigner_pks).unwrap();
+        let tweak = TreeTxOutputScript::new(expiry, server_pk)
+            .sweep_spend_leaf(&secp, from_musig_xonly(key_agg_cache.agg_pk()))
+            .tap_tweak();
+        key_agg_cache
+            .pubkey_xonly_tweak_add(&::musig::Scalar::from(
+                ::musig::SecretKey::from_secret_bytes(*tweak.as_byte_array()).unwrap(),
+            ))
+            .unwrap();
+        let msg = tree_tx_sighash(tree_tx, &graph.as_map(), &commitment_tx).unwrap();
+        let sig = musig::Session::new(&key_agg_cache, agg_nonce, &msg)
+            .partial_sig_agg(&partial_sigs.iter().collect::<Vec<_>>())
+            .assume_valid();
+
+        let output_key =
+            XOnlyPublicKey::from_slice(&script_pubkey.as_bytes()[2..]).expect("P2TR output key");
+        secp.verify_schnorr(
+            &schnorr::Signature::from_slice(&sig.to_byte_array()).unwrap(),
+            &secp256k1::Message::from_digest(msg),
+            &output_key,
+        )
+        .expect("the signature verifies against the tree output script");
+    }
+
+    #[test]
+    fn aggregate_cosigner_pk_ignores_key_order() {
+        let pks = [1, 2, 3].map(|n| cosigner_kp(n).public_key());
+        let reversed = [pks[2], pks[1], pks[0]];
+
+        assert_eq!(
+            aggregate_cosigner_pk(&pks).unwrap(),
+            aggregate_cosigner_pk(&reversed).unwrap()
+        );
+        assert!(aggregate_cosigner_pk(&[]).is_err());
     }
 
     /// The public nonces must be a pure function of the RNG stream. A nonce derived from anything
