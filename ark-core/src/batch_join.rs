@@ -345,6 +345,8 @@ struct BatchState<'a> {
     nonce_trees: HashMap<PublicKey, NonceKps>,
     agg_nonces: HashMap<Txid, musig::AggregatedNonce>,
     tree_signed: bool,
+    /// The commitment transaction we signed forfeits or boarding inputs for, or would have.
+    finalized_commitment_txid: Option<Txid>,
 }
 
 impl<'a> BatchState<'a> {
@@ -381,6 +383,7 @@ impl<'a> BatchState<'a> {
             nonce_trees: HashMap::new(),
             agg_nonces: HashMap::new(),
             tree_signed: false,
+            finalized_commitment_txid: None,
         }
     }
 
@@ -612,6 +615,7 @@ impl<'a> BatchState<'a> {
                 tracing::debug!(%commitment_txid, "Batch finalization started");
 
                 self.check_finalized_commitment_tx(&e.commitment_tx)?;
+                self.finalized_commitment_txid = Some(commitment_txid);
 
                 let forfeits = self.forfeits(&e.commitment_tx, sign_forfeit)?;
 
@@ -642,6 +646,13 @@ impl<'a> BatchState<'a> {
             StreamEvent::BatchFinalized(e) => {
                 if self.step != Step::Finalized || self.is_other_batch(&e.id) {
                     return Ok(Next::Continue);
+                }
+
+                if self.finalized_commitment_txid != Some(e.commitment_txid) {
+                    return Err(Error::ad_hoc(format!(
+                        "batch finalized with commitment transaction {}, not the checked one",
+                        e.commitment_txid
+                    )));
                 }
 
                 tracing::info!(batch_id = e.id, commitment_txid = %e.commitment_txid, "Batch finalized");

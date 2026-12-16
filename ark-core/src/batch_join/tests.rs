@@ -521,6 +521,35 @@ fn checks_onchain_outputs_when_tree_signing_is_skipped() {
     }
 }
 
+#[test]
+fn refuses_a_completion_of_another_commitment_tx_than_the_finalized_one() {
+    let payout = TxOut {
+        value: Amount::from_sat(5_000),
+        script_pubkey: vtxo_script(7),
+    };
+    let intent = intent(vec![payout.clone()], vec![0]);
+    let address = forfeit_address();
+    let mut state = BatchState::new(params(&intent, &[], &address));
+    let checked = Psbt::from_unsigned_tx(tx(OutPoint::null(), vec![payout.clone()])).unwrap();
+    let other = Psbt::from_unsigned_tx(tx(
+        OutPoint::null(),
+        vec![
+            payout,
+            TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: vtxo_script(8),
+            },
+        ],
+    ))
+    .unwrap();
+
+    handle(&mut state, batch_started(BATCH, true)).unwrap();
+    assert_continue(handle(&mut state, batch_finalization(BATCH, &checked)));
+
+    let err = handle(&mut state, batch_finalized(BATCH, &other)).unwrap_err();
+    assert!(err.to_string().contains("not the checked one"), "{err}");
+}
+
 /// A server that records the calls it gets.
 #[derive(Default)]
 struct RecordingServer {
