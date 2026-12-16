@@ -116,10 +116,13 @@ fn batch(cosigner: PublicKey, pays: ScriptBuf, amount: Amount) -> Batch {
 
     let root = node(
         OutPoint::new(txid(&commitment), BATCH_OUTPUT_VTXO_INDEX),
-        vec![TxOut {
-            value: amount,
-            script_pubkey: pays,
-        }],
+        vec![
+            TxOut {
+                value: amount,
+                script_pubkey: pays,
+            },
+            crate::anchor_output(),
+        ],
         cosigner,
     );
 
