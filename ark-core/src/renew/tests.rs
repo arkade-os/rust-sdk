@@ -270,3 +270,76 @@ fn needs_a_signature_for_each_extra_key() {
         .unwrap();
     assert_eq!(intents.register.proof.inputs[1].tap_script_sigs.len(), 1);
 }
+
+#[test]
+fn moves_each_vtxos_assets_to_its_renewed_output() {
+    use crate::asset::packet::Packet;
+    use crate::asset::packet::ASSET_PACKET_TYPE;
+    use crate::asset::AssetId;
+    use crate::extension::find_packet_payload;
+    use crate::server::Asset;
+
+    let asset = |id: u8, amount: u64| Asset {
+        asset_id: AssetId {
+            txid: Txid::from_byte_array([id; 32]),
+            group_index: 0,
+        },
+        amount,
+    };
+
+    // VTXO 0 carries asset B, VTXO 1 carries assets A and B, VTXO 2 carries asset A: the groups
+    // come out sorted by asset ID, and VTXOs carrying the same asset share its group.
+    let mut v0 = vtxo(1, covenant_leaf());
+    v0.assets = vec![asset(0xbb, 10)];
+    let mut v1 = vtxo(2, covenant_leaf());
+    v1.assets = vec![asset(0xaa, 20), asset(0xbb, 30)];
+    let mut v2 = vtxo(3, covenant_leaf());
+    v2.assets = vec![asset(0xaa, 40)];
+
+    let renewal = renewal(vec![v0, v1, v2]).unwrap();
+    let intents = renewal.intents(Amount::ZERO, no_signatures).unwrap();
+
+    for intent in [&intents.register, &intents.delete] {
+        let payload = find_packet_payload(&intent.proof.unsigned_tx, ASSET_PACKET_TYPE)
+            .unwrap()
+            .expect("asset packet");
+        let packet = Packet::decode(payload).unwrap();
+
+        // (asset ID byte, [(input index, amount)], [(output index, amount)]): proof input `k + 1`
+        // spends VTXO `k`, output `k` renews it.
+        let groups = packet
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.asset_id.expect("existing asset").txid.to_byte_array()[0],
+                    g.inputs
+                        .iter()
+                        .map(|i| (i.intent_txid, i.input_index, i.amount))
+                        .collect::<Vec<_>>(),
+                    g.outputs
+                        .iter()
+                        .map(|o| (o.output_index, o.amount))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            groups,
+            vec![
+                (
+                    0xaa,
+                    vec![(None, 2, 20), (None, 3, 40)],
+                    vec![(1, 20), (2, 40)]
+                ),
+                (
+                    0xbb,
+                    vec![(None, 1, 10), (None, 2, 30)],
+                    vec![(0, 10), (1, 30)]
+                ),
+            ]
+        );
+        assert!(packet.groups.iter().all(|g| g.control_asset.is_none()));
+    }
+}

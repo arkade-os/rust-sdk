@@ -313,7 +313,7 @@ impl Renewal {
     fn extension_output(&self) -> Result<TxOut, Error> {
         let mut packets = Vec::new();
 
-        if let Some(assets) = self.asset_packet() {
+        if let Some(assets) = self.asset_packet()? {
             packets.push((packet::ASSET_PACKET_TYPE, assets.encode()));
         }
 
@@ -344,17 +344,21 @@ impl Renewal {
     }
 
     /// An asset packet that moves the assets of proof input `k + 1` to output `k`.
-    fn asset_packet(&self) -> Option<packet::Packet> {
+    fn asset_packet(&self) -> Result<Option<packet::Packet>, Error> {
         let mut groups: Vec<packet::AssetGroup> = Vec::new();
 
         for (k, vtxo) in self.vtxos.iter().enumerate() {
+            let input_index = u16::try_from(k + 1).map_err(|_| Error::ad_hoc("too many VTXOs"))?;
+            let output_index = u16::try_from(k).map_err(|_| Error::ad_hoc("too many VTXOs"))?;
+
             for asset in vtxo.assets.iter() {
                 let input = packet::AssetInput {
-                    input_index: k as u16 + 1,
+                    intent_txid: None,
+                    input_index,
                     amount: asset.amount,
                 };
                 let output = packet::AssetOutput {
-                    output_index: k as u16,
+                    output_index,
                     amount: asset.amount,
                 };
 
@@ -378,7 +382,7 @@ impl Renewal {
         }
 
         if groups.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         groups.sort_by_key(|g| {
@@ -389,7 +393,7 @@ impl Renewal {
             )
         });
 
-        Some(packet::Packet { groups })
+        Ok(Some(packet::Packet { groups }))
     }
 }
 
@@ -471,6 +475,7 @@ fn check_vtxo(signer_pks: &[XOnlyPublicKey], vtxo: &CovenantVtxo) -> Result<(), 
 fn leaf_keys(leaf: &ScriptBuf) -> Vec<XOnlyPublicKey> {
     leaf.instructions()
         .filter_map(|i| match i {
+            // A 32-byte push that is not a curve point is data (e.g. a hash), not a key.
             Ok(Instruction::PushBytes(bytes)) if bytes.len() == 32 => {
                 XOnlyPublicKey::from_slice(bytes.as_bytes()).ok()
             }
