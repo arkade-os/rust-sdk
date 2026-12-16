@@ -343,3 +343,28 @@ fn moves_each_vtxos_assets_to_its_renewed_output() {
         assert!(packet.groups.iter().all(|g| g.control_asset.is_none()));
     }
 }
+
+#[test]
+fn a_condition_hash_is_not_a_signer_key() {
+    use bitcoin::opcodes::all::OP_EQUAL;
+    use bitcoin::opcodes::all::OP_SHA256;
+    use bitcoin::opcodes::all::OP_VERIFY;
+
+    // SHA256(00000001), which happens to be a valid x-coordinate.
+    let hash = bitcoin::hashes::sha256::Hash::hash(&[0, 0, 0, 1]);
+    assert!(XOnlyPublicKey::from_slice(hash.as_byte_array()).is_ok());
+
+    let leaf = ScriptBuf::builder()
+        .push_opcode(OP_SHA256)
+        .push_slice(hash.as_byte_array())
+        .push_opcode(OP_EQUAL)
+        .push_opcode(OP_VERIFY)
+        .push_x_only_key(&tweaked_key())
+        .push_opcode(OP_CHECKSIG)
+        .into_script();
+
+    let mut v = vtxo(1, leaf);
+    v.condition_witness = vec![vec![0, 0, 0, 1]];
+
+    renewal(vec![v]).unwrap();
+}

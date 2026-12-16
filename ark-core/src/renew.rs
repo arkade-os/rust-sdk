@@ -25,6 +25,9 @@ use ark_script::tweak::arkade_script_hash;
 use ark_script::tweak::compute_arkade_script_public_key;
 use bitcoin::key::Keypair;
 use bitcoin::key::Secp256k1;
+use bitcoin::opcodes::all::OP_CHECKSIG;
+use bitcoin::opcodes::all::OP_CHECKSIGADD;
+use bitcoin::opcodes::all::OP_CHECKSIGVERIFY;
 use bitcoin::opcodes::all::OP_CSV;
 use bitcoin::psbt;
 use bitcoin::script::Instruction;
@@ -471,12 +474,22 @@ fn check_vtxo(signer_pks: &[XOnlyPublicKey], vtxo: &CovenantVtxo) -> Result<(), 
     Ok(())
 }
 
-/// Every key pushed in `leaf`.
+/// Every key `leaf` checks a signature for: a 32-byte push directly followed by `OP_CHECKSIG`,
+/// `OP_CHECKSIGVERIFY` or `OP_CHECKSIGADD`. Any other 32-byte push is data, such as the hash of a
+/// condition, even when it happens to be a valid x-coordinate.
 fn leaf_keys(leaf: &ScriptBuf) -> Vec<XOnlyPublicKey> {
-    leaf.instructions()
-        .filter_map(|i| match i {
-            // A 32-byte push that is not a curve point is data (e.g. a hash), not a key.
-            Ok(Instruction::PushBytes(bytes)) if bytes.len() == 32 => {
+    let instructions = leaf
+        .instructions()
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+
+    instructions
+        .windows(2)
+        .filter_map(|w| match (&w[0], &w[1]) {
+            (Instruction::PushBytes(bytes), Instruction::Op(op))
+                if bytes.len() == 32
+                    && [OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CHECKSIGADD].contains(op) =>
+            {
                 XOnlyPublicKey::from_slice(bytes.as_bytes()).ok()
             }
             _ => None,
@@ -496,7 +509,7 @@ pub fn operator_covenant_leaf(
 
     Ok(ScriptBuf::builder()
         .push_x_only_key(&key)
-        .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+        .push_opcode(OP_CHECKSIG)
         .into_script())
 }
 
