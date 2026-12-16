@@ -850,8 +850,9 @@ where
 
         let (server_forfeit_pk, _) = server_info.forfeit_pk.x_only_public_key();
 
+        let server = TimedBatchServer::new(self.network_client(), self.inner.timeout);
         let commitment_txid = join_batch(
-            &self.network_client(),
+            &server,
             &mut events,
             rng,
             JoinBatch {
@@ -869,7 +870,8 @@ where
             },
             no_boarding_inputs,
         )
-        .await?;
+        .await
+        .map_err(|e| server.error(e))?;
 
         tracing::info!(%commitment_txid, "Delegated batch finalized");
 
@@ -1565,8 +1567,9 @@ where
 
             let (server_forfeit_pk, _) = server_info.forfeit_pk.x_only_public_key();
 
+            let server = TimedBatchServer::new(self.network_client(), self.inner.timeout);
             let commitment_txid = join_batch(
-                &self.network_client(),
+                &server,
                 &mut events,
                 rng,
                 JoinBatch {
@@ -1587,7 +1590,8 @@ where
                         .map_err(|e| ark_core::Error::ad_hoc(e.to_string()))
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| server.error(e))?;
 
             Ok(commitment_txid)
         }
@@ -1738,4 +1742,103 @@ pub(crate) struct PreparedIntent {
     pub onchain_inputs: Vec<batch::OnChainInput>,
     /// The original VTXO inputs (needed for forfeit signing).
     pub vtxo_inputs: Vec<intent::Input>,
+}
+
+/// The Ark server, as [`join_batch`] calls it: every call is bounded by the client timeout, and a
+/// server-info change is remembered so that the caller can surface it as
+/// [`Error::is_server_info_changed`].
+struct TimedBatchServer {
+    inner: ark_grpc::Client,
+    timeout: std::time::Duration,
+    server_info_changed: std::sync::atomic::AtomicBool,
+}
+
+impl TimedBatchServer {
+    fn new(inner: ark_grpc::Client, timeout: std::time::Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            server_info_changed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Note a server-info change in the result of a call.
+    fn note(&self, result: Result<(), ark_grpc::Error>) -> Result<(), Error> {
+        result.map_err(|e| {
+            if e.is_server_info_changed() {
+                self.server_info_changed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            Error::from(e)
+        })
+    }
+
+    /// Turn an error of [`join_batch`] into a client error, keeping a server-info change visible.
+    fn error(&self, error: ark_core::Error) -> Error {
+        let error = Error::from(error);
+
+        if self
+            .server_info_changed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Error::server_info_changed(error)
+        } else {
+            error
+        }
+    }
+}
+
+impl ark_core::batch_join::BatchServer for TimedBatchServer {
+    type Error = Error;
+
+    async fn confirm_registration(&self, intent_id: String) -> Result<(), Error> {
+        self.note(timeout_op(self.timeout, self.inner.confirm_registration(intent_id)).await?)
+    }
+
+    async fn submit_tree_nonces(
+        &self,
+        batch_id: &str,
+        cosigner_pk: PublicKey,
+        nonces: server::NoncePks,
+    ) -> Result<(), Error> {
+        self.note(
+            timeout_op(
+                self.timeout,
+                self.inner.submit_tree_nonces(batch_id, cosigner_pk, nonces),
+            )
+            .await?,
+        )
+    }
+
+    async fn submit_tree_signatures(
+        &self,
+        batch_id: &str,
+        cosigner_pk: PublicKey,
+        signatures: server::PartialSigTree,
+    ) -> Result<(), Error> {
+        self.note(
+            timeout_op(
+                self.timeout,
+                self.inner
+                    .submit_tree_signatures(batch_id, cosigner_pk, signatures),
+            )
+            .await?,
+        )
+    }
+
+    async fn submit_signed_forfeit_txs(
+        &self,
+        signed_forfeit_txs: Vec<Psbt>,
+        signed_commitment_tx: Option<Psbt>,
+    ) -> Result<(), Error> {
+        self.note(
+            timeout_op(
+                self.timeout,
+                self.inner
+                    .submit_signed_forfeit_txs(signed_forfeit_txs, signed_commitment_tx),
+            )
+            .await?,
+        )
+    }
 }
