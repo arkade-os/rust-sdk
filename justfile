@@ -88,7 +88,7 @@ test:
 # Run all e2e tests (the regtest stack must be running locally).
 e2e-tests:
     @echo running e2e tests
-    cargo test -p e2e-tests -- --ignored --nocapture
+    cargo test -p e2e-tests -- --ignored --nocapture --test-threads=1
 
 # Run the e2e test that turns on non-zero intent fees (the regtest stack must be running locally).
 # It changes the operator's fees while it runs, so don't run other tests against the stack meanwhile.
