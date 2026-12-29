@@ -9,6 +9,7 @@ use ark_core::contract::DelegateVtxoContract;
 use ark_core::contract::PathContext;
 use ark_core::contract::SpendSelection;
 use ark_core::contract::StoredContract;
+use ark_core::contract::UnifiedHtlcContract;
 use ark_core::contract::VhtlcContract;
 use ark_core::contract::VhtlcV2Contract;
 use ark_core::server;
@@ -768,7 +769,8 @@ impl ContractManager {
         self.register::<DelegateVtxoContract>()?;
         self.register::<BoardingContract>()?;
         self.register::<VhtlcContract>()?;
-        self.register::<VhtlcV2Contract>()
+        self.register::<VhtlcV2Contract>()?;
+        self.register::<UnifiedHtlcContract>()
     }
 
     pub fn insert<T: ContractSpec>(

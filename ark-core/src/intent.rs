@@ -1,4 +1,5 @@
 use crate::contract::SpendSelection;
+use crate::renew::reveal_arkade_tweaks;
 use crate::Asset;
 use crate::Error;
 use crate::ErrorContext;
@@ -53,6 +54,8 @@ pub struct Input {
     /// Extra witness elements for spending (e.g., preimage for ArkNotes).
     /// When set, these are used instead of generating a signature.
     extra_witness: Option<Vec<Vec<u8>>>,
+    /// See [`SpendSelection::arkade_tweaks`].
+    arkade_tweaks: Vec<[u8; 32]>,
 }
 
 impl Input {
@@ -78,6 +81,7 @@ impl Input {
             is_swept,
             assets,
             extra_witness: None,
+            arkade_tweaks: Vec::new(),
         }
     }
 
@@ -104,6 +108,7 @@ impl Input {
             assets,
             extra_witness: (!spend_selection.extra_witness.is_empty())
                 .then_some(spend_selection.extra_witness),
+            arkade_tweaks: spend_selection.arkade_tweaks,
         }
     }
 
@@ -131,6 +136,7 @@ impl Input {
             is_swept,
             assets,
             extra_witness: Some(extra_witness),
+            arkade_tweaks: Vec::new(),
         }
     }
 
@@ -164,6 +170,11 @@ impl Input {
 
     pub fn extra_witness(&self) -> Option<&[Vec<u8>]> {
         self.extra_witness.as_deref()
+    }
+
+    /// See [`SpendSelection::arkade_tweaks`].
+    pub fn arkade_tweaks(&self) -> &[[u8; 32]] {
+        &self.arkade_tweaks
     }
 
     /// The absolute locktime the spend leaf needs, `0` if none.
@@ -272,6 +283,7 @@ where
                 },
                 bytes,
             );
+            reveal_arkade_tweaks(proof_input, &inputs[i - 1].arkade_tweaks);
             proof_input
                 .tap_scripts
                 .insert(control_block, (script, taproot::LeafVersion::TapScript));

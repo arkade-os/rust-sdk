@@ -3,6 +3,7 @@ use crate::asset;
 use crate::asset::packet::add_asset_packet_to_psbt;
 use crate::asset::AssetId;
 use crate::contract::SpendSelection;
+use crate::renew::reveal_arkade_tweaks;
 use crate::script::tr_script_pubkey;
 use crate::server;
 use crate::ArkAddress;
@@ -75,6 +76,8 @@ pub struct VtxoInput {
     outpoint: OutPoint,
     /// All the assets carried by this VTXO.
     assets: Vec<Asset>,
+    /// See [`SpendSelection::arkade_tweaks`].
+    arkade_tweaks: Vec<[u8; 32]>,
 }
 
 impl VtxoInput {
@@ -97,6 +100,7 @@ impl VtxoInput {
             amount,
             outpoint,
             assets,
+            arkade_tweaks: Vec::new(),
         }
     }
 
@@ -109,16 +113,19 @@ impl VtxoInput {
         assets: Vec<Asset>,
     ) -> Self {
         let (spend_script, control_block) = spend_selection.spend_info();
-        Self::new(
-            spend_script,
-            spend_selection.locktime,
-            control_block,
-            tapscripts,
-            script_pubkey,
-            amount,
-            outpoint,
-            assets,
-        )
+        Self {
+            arkade_tweaks: spend_selection.arkade_tweaks,
+            ..Self::new(
+                spend_script,
+                spend_selection.locktime,
+                control_block,
+                tapscripts,
+                script_pubkey,
+                amount,
+                outpoint,
+                assets,
+            )
+        }
     }
 
     pub fn outpoint(&self) -> OutPoint {
@@ -401,6 +408,13 @@ pub fn build_offchain_transactions(
                 key: VTXO_TAPROOT_KEY.to_vec(),
             },
             bytes,
+        );
+
+        // The checkpoint carries the VTXO's full taptree, but arkd reads this field from the Ark
+        // transaction.
+        reveal_arkade_tweaks(
+            &mut unsigned_ark_psbt.inputs[i],
+            &vtxo_inputs[i].arkade_tweaks,
         );
     }
 
@@ -934,7 +948,7 @@ fn create_burn_packet(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::asset::packet::AssetGroup;
     use crate::asset::packet::AssetInput;
@@ -1505,7 +1519,7 @@ mod tests {
         );
     }
 
-    fn test_server_info() -> Info {
+    pub(crate) fn test_server_info() -> Info {
         let signer_pk = "0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
             .parse()
             .unwrap();

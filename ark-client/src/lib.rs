@@ -13,6 +13,7 @@ use ark_core::contract::ContractType;
 use ark_core::contract::DefaultVtxoContract;
 use ark_core::contract::DelegateVtxoContract;
 use ark_core::contract::StoredContract;
+use ark_core::contract::UnifiedHtlcContract;
 use ark_core::contract::VhtlcContract;
 use ark_core::contract::VhtlcV2Contract;
 use ark_core::history;
@@ -25,6 +26,7 @@ use ark_core::server::GetVtxosRequest;
 use ark_core::server::SubscriptionFilter;
 use ark_core::server::SubscriptionResponse;
 use ark_core::server::VirtualTxOutPoint;
+use ark_core::unified_htlc::Rail;
 use ark_core::ArkAddress;
 use ark_core::ExplorerUtxo;
 use ark_core::UtxoCoinSelection;
@@ -886,6 +888,21 @@ fn contract_info_from_stored(
                 Some(address),
                 Some(ContractAddressKind::Ark),
                 Some(data.options.server),
+            )
+        }
+        contract_type if *contract_type == ContractType::unified_htlc_v1() => {
+            let data: UnifiedHtlcContract =
+                serde_json::from_value(contract.data.clone()).map_err(|e| {
+                    Error::ad_hoc(format!("failed to decode unified HTLC contract: {e}"))
+                })?;
+            let address_kind = match data.options.rail {
+                Rail::Arkade => ContractAddressKind::Ark,
+                Rail::Bitcoin { .. } => ContractAddressKind::Bitcoin,
+            };
+            (
+                Some(data.address(server_info.network)?),
+                Some(address_kind),
+                Some(data.options.operator),
             )
         }
         _ => {
