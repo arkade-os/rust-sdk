@@ -378,19 +378,7 @@ where
         )));
     }
 
-    let mut lock_time = LockTime::ZERO;
-    for locktime in inputs.iter().filter_map(|i| i.selection.locktime) {
-        if locktime == LockTime::ZERO {
-            continue;
-        }
-        if lock_time != LockTime::ZERO && !lock_time.is_same_unit(locktime) {
-            return Err(Error::transaction("inputs mix height and time locktimes"));
-        }
-        if lock_time == LockTime::ZERO || locktime.to_consensus_u32() > lock_time.to_consensus_u32()
-        {
-            lock_time = locktime;
-        }
-    }
+    let lock_time = highest_lock_time(inputs.iter().map(|i| &i.selection))?;
 
     let input = inputs
         .iter()
@@ -478,6 +466,27 @@ where
     );
 
     Ok(tx)
+}
+
+/// The transaction locktime that satisfies the CLTV of every selected leaf, `0` if none has one.
+pub(crate) fn highest_lock_time<'a>(
+    selections: impl Iterator<Item = &'a SpendSelection>,
+) -> Result<LockTime, Error> {
+    let mut lock_time = LockTime::ZERO;
+    for locktime in selections.filter_map(|selection| selection.locktime) {
+        if locktime == LockTime::ZERO {
+            continue;
+        }
+        if lock_time != LockTime::ZERO && !lock_time.is_same_unit(locktime) {
+            return Err(Error::transaction("inputs mix height and time locktimes"));
+        }
+        if lock_time == LockTime::ZERO || locktime.to_consensus_u32() > lock_time.to_consensus_u32()
+        {
+            lock_time = locktime;
+        }
+    }
+
+    Ok(lock_time)
 }
 
 /// Build a topologically sorted unilateral exit branch of TXIDs for a VTXO from a

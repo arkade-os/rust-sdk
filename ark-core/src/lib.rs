@@ -18,6 +18,7 @@ pub mod extension;
 pub mod history;
 pub mod intent;
 pub mod introspector;
+pub mod onchain_cosign;
 pub mod renew;
 pub mod script;
 pub mod send;
