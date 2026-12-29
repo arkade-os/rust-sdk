@@ -579,273 +579,6 @@ pub fn build_unilateral_exit_tree_txids(
     Ok(vec![sorted])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn txid(n: u8) -> Txid {
-        Txid::from_byte_array([n; 32])
-    }
-
-    fn chain(
-        txid: Txid,
-        tx_type: server::ChainedTxType,
-        spends: impl Into<Vec<Txid>>,
-    ) -> server::VtxoChain {
-        server::VtxoChain {
-            txid,
-            tx_type,
-            spends: spends.into(),
-            expires_at: 0,
-        }
-    }
-
-    fn exit_branch(chains: Vec<server::VtxoChain>, ark_txid: Txid) -> Vec<Txid> {
-        build_unilateral_exit_tree_txids(&server::VtxoChains { inner: chains }, ark_txid)
-            .expect("valid unilateral exit branch")
-            .pop()
-            .expect("one topological branch")
-    }
-
-    #[test]
-    fn exit_signer_finds_leaf_in_tap_scripts() {
-        let secp = Secp256k1::new();
-        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
-        let (pk, _) = kp.x_only_public_key();
-        let sequence = Sequence::from_height(144);
-        let script = crate::script::csv_sig_script(sequence, pk);
-        let spend_info = taproot::TaprootBuilder::new()
-            .add_leaf(0, script.clone())
-            .unwrap()
-            .finalize(&secp, pk)
-            .unwrap();
-        let control_block = spend_info
-            .control_block(&(script.clone(), taproot::LeafVersion::TapScript))
-            .unwrap();
-        let script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
-        let address = Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap();
-        let input = VtxoInput::new(
-            OutPoint::new(txid(1), 0),
-            sequence,
-            TxOut {
-                value: Amount::from_sat(10_000),
-                script_pubkey,
-            },
-            (script.clone(), control_block),
-        );
-
-        let tx = create_unilateral_exit_transaction(
-            address.clone(),
-            Amount::from_sat(9_000),
-            address,
-            Amount::ZERO,
-            &[],
-            &[input],
-            |input, msg| {
-                assert_eq!(input.witness_script, None);
-                assert_eq!(crate::script::spend_script(input)?, &script);
-                Ok(vec![(secp.sign_schnorr_no_aux_rand(&msg, &kp), pk)])
-            },
-        )
-        .unwrap();
-
-        assert_eq!(tx.input[0].witness.len(), 3);
-    }
-
-    /// A single 10 000 sat VTXO input spendable by `kp` through a CSV leaf, and an address for
-    /// the outputs.
-    fn exit_input(
-        secp: &Secp256k1<secp256k1::All>,
-        kp: &secp256k1::Keypair,
-    ) -> (VtxoInput, Address) {
-        let (pk, _) = kp.x_only_public_key();
-        let sequence = Sequence::from_height(144);
-        let script = crate::script::csv_sig_script(sequence, pk);
-        let spend_info = taproot::TaprootBuilder::new()
-            .add_leaf(0, script.clone())
-            .unwrap()
-            .finalize(secp, pk)
-            .unwrap();
-        let control_block = spend_info
-            .control_block(&(script.clone(), taproot::LeafVersion::TapScript))
-            .unwrap();
-        let script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
-        let address = Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap();
-        let input = VtxoInput::new(
-            OutPoint::new(txid(1), 0),
-            sequence,
-            TxOut {
-                value: Amount::from_sat(10_000),
-                script_pubkey,
-            },
-            (script, control_block),
-        );
-
-        (input, address)
-    }
-
-    #[test]
-    fn exit_transaction_pays_the_fee() {
-        let secp = Secp256k1::new();
-        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
-        let (pk, _) = kp.x_only_public_key();
-        let (input, address) = exit_input(&secp, &kp);
-        let sign =
-            |_: &mut psbt::Input, msg| Ok(vec![(secp.sign_schnorr_no_aux_rand(&msg, &kp), pk)]);
-
-        let tx = create_unilateral_exit_transaction(
-            address.clone(),
-            Amount::from_sat(6_000),
-            address.clone(),
-            Amount::from_sat(500),
-            &[],
-            std::slice::from_ref(&input),
-            sign,
-        )
-        .unwrap();
-
-        let outputs: Amount = tx.output.iter().map(|o| o.value).sum();
-        assert_eq!(tx.output.len(), 2);
-        assert_eq!(tx.output[1].value, Amount::from_sat(3_500));
-        assert_eq!(Amount::from_sat(10_000) - outputs, Amount::from_sat(500));
-
-        // Change below dust goes to the fee instead of making the transaction non-standard.
-        let tx = create_unilateral_exit_transaction(
-            address.clone(),
-            Amount::from_sat(9_400),
-            address.clone(),
-            Amount::from_sat(500),
-            &[],
-            std::slice::from_ref(&input),
-            sign,
-        )
-        .unwrap();
-
-        assert_eq!(tx.output.len(), 1);
-        assert_eq!(tx.output[0].value, Amount::from_sat(9_400));
-
-        // The inputs must cover the amount and the fee.
-        let err = create_unilateral_exit_transaction(
-            address.clone(),
-            Amount::from_sat(9_600),
-            address,
-            Amount::from_sat(500),
-            &[],
-            &[input],
-            sign,
-        );
-        assert!(err.is_err());
-    }
-
-    #[test]
-    fn condition_witness_elements_decode_encoded_witness() {
-        let elements = vec![
-            b"preimage".to_vec(),
-            Vec::new(),
-            vec![0; 253],
-            vec![1, 2, 3, 4],
-        ];
-        let mut input = psbt::Input::default();
-
-        input.unknown.insert(
-            psbt::raw::Key {
-                type_value: 222,
-                key: VTXO_CONDITION_KEY.to_vec(),
-            },
-            crate::intent::encode_witness(&elements),
-        );
-
-        assert_eq!(condition_witness_elements(&input).unwrap(), elements);
-    }
-
-    #[test]
-    fn unilateral_exit_txids_for_linear_chain_are_parent_first() {
-        let commitment = txid(1);
-        let tree = txid(2);
-        let ark = txid(3);
-
-        let branch = exit_branch(
-            vec![
-                chain(commitment, server::ChainedTxType::Commitment, []),
-                chain(tree, server::ChainedTxType::Tree, [commitment]),
-                chain(ark, server::ChainedTxType::Ark, [tree]),
-            ],
-            ark,
-        );
-
-        assert_eq!(branch, vec![tree, ark]);
-    }
-
-    #[test]
-    fn unilateral_exit_txids_deduplicate_merged_ancestor_dag() {
-        let commitment = txid(1);
-        let left = txid(2);
-        let right = txid(3);
-        let merge = txid(4);
-        let ark = txid(5);
-
-        let branch = exit_branch(
-            vec![
-                chain(commitment, server::ChainedTxType::Commitment, []),
-                chain(left, server::ChainedTxType::Tree, [commitment]),
-                chain(right, server::ChainedTxType::Tree, [commitment]),
-                chain(merge, server::ChainedTxType::Checkpoint, [left, right]),
-                chain(ark, server::ChainedTxType::Ark, [merge]),
-            ],
-            ark,
-        );
-
-        assert_eq!(branch, vec![left, right, merge, ark]);
-    }
-
-    #[test]
-    fn unilateral_exit_txids_avoid_exponential_path_enumeration() {
-        let commitment = txid(1);
-        let a1 = txid(2);
-        let b1 = txid(3);
-        let m1 = txid(4);
-        let a2 = txid(5);
-        let b2 = txid(6);
-        let m2 = txid(7);
-        let ark = txid(8);
-
-        let branch = exit_branch(
-            vec![
-                chain(commitment, server::ChainedTxType::Commitment, []),
-                chain(a1, server::ChainedTxType::Tree, [commitment]),
-                chain(b1, server::ChainedTxType::Tree, [commitment]),
-                chain(m1, server::ChainedTxType::Checkpoint, [a1, b1]),
-                chain(a2, server::ChainedTxType::Tree, [m1]),
-                chain(b2, server::ChainedTxType::Tree, [m1]),
-                chain(m2, server::ChainedTxType::Checkpoint, [a2, b2]),
-                chain(ark, server::ChainedTxType::Ark, [m2]),
-            ],
-            ark,
-        );
-
-        assert_eq!(branch, vec![a1, b1, m1, a2, b2, m2, ark]);
-    }
-
-    #[test]
-    fn unilateral_exit_txids_reject_cycles() {
-        let a = txid(1);
-        let b = txid(2);
-
-        let err = build_unilateral_exit_tree_txids(
-            &server::VtxoChains {
-                inner: vec![
-                    chain(a, server::ChainedTxType::Ark, [b]),
-                    chain(b, server::ChainedTxType::Checkpoint, [a]),
-                ],
-            },
-            a,
-        )
-        .expect_err("cycle should be rejected");
-
-        assert!(err.to_string().contains("cycle"));
-    }
-}
-
 /// The full path from a commitment transaction to a VTXO. The entire path must be published
 /// on-chain to execute a unilateral exit with this VTXO.
 ///
@@ -1193,4 +926,271 @@ fn find_anchor_outpoint(tx: &Transaction) -> Result<OutPoint, Error> {
     }
 
     Err(Error::transaction("anchor output not found in transaction"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn txid(n: u8) -> Txid {
+        Txid::from_byte_array([n; 32])
+    }
+
+    fn chain(
+        txid: Txid,
+        tx_type: server::ChainedTxType,
+        spends: impl Into<Vec<Txid>>,
+    ) -> server::VtxoChain {
+        server::VtxoChain {
+            txid,
+            tx_type,
+            spends: spends.into(),
+            expires_at: 0,
+        }
+    }
+
+    fn exit_branch(chains: Vec<server::VtxoChain>, ark_txid: Txid) -> Vec<Txid> {
+        build_unilateral_exit_tree_txids(&server::VtxoChains { inner: chains }, ark_txid)
+            .expect("valid unilateral exit branch")
+            .pop()
+            .expect("one topological branch")
+    }
+
+    #[test]
+    fn exit_signer_finds_leaf_in_tap_scripts() {
+        let secp = Secp256k1::new();
+        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+        let (pk, _) = kp.x_only_public_key();
+        let sequence = Sequence::from_height(144);
+        let script = crate::script::csv_sig_script(sequence, pk);
+        let spend_info = taproot::TaprootBuilder::new()
+            .add_leaf(0, script.clone())
+            .unwrap()
+            .finalize(&secp, pk)
+            .unwrap();
+        let control_block = spend_info
+            .control_block(&(script.clone(), taproot::LeafVersion::TapScript))
+            .unwrap();
+        let script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+        let address = Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap();
+        let input = VtxoInput::new(
+            OutPoint::new(txid(1), 0),
+            sequence,
+            TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey,
+            },
+            (script.clone(), control_block),
+        );
+
+        let tx = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(9_000),
+            address,
+            Amount::ZERO,
+            &[],
+            &[input],
+            |input, msg| {
+                assert_eq!(input.witness_script, None);
+                assert_eq!(crate::script::spend_script(input)?, &script);
+                Ok(vec![(secp.sign_schnorr_no_aux_rand(&msg, &kp), pk)])
+            },
+        )
+        .unwrap();
+
+        assert_eq!(tx.input[0].witness.len(), 3);
+    }
+
+    /// A single 10 000 sat VTXO input spendable by `kp` through a CSV leaf, and an address for
+    /// the outputs.
+    fn exit_input(
+        secp: &Secp256k1<secp256k1::All>,
+        kp: &secp256k1::Keypair,
+    ) -> (VtxoInput, Address) {
+        let (pk, _) = kp.x_only_public_key();
+        let sequence = Sequence::from_height(144);
+        let script = crate::script::csv_sig_script(sequence, pk);
+        let spend_info = taproot::TaprootBuilder::new()
+            .add_leaf(0, script.clone())
+            .unwrap()
+            .finalize(secp, pk)
+            .unwrap();
+        let control_block = spend_info
+            .control_block(&(script.clone(), taproot::LeafVersion::TapScript))
+            .unwrap();
+        let script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+        let address = Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap();
+        let input = VtxoInput::new(
+            OutPoint::new(txid(1), 0),
+            sequence,
+            TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey,
+            },
+            (script, control_block),
+        );
+
+        (input, address)
+    }
+
+    #[test]
+    fn exit_transaction_pays_the_fee() {
+        let secp = Secp256k1::new();
+        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+        let (pk, _) = kp.x_only_public_key();
+        let (input, address) = exit_input(&secp, &kp);
+        let sign =
+            |_: &mut psbt::Input, msg| Ok(vec![(secp.sign_schnorr_no_aux_rand(&msg, &kp), pk)]);
+
+        let tx = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(6_000),
+            address.clone(),
+            Amount::from_sat(500),
+            &[],
+            std::slice::from_ref(&input),
+            sign,
+        )
+        .unwrap();
+
+        let outputs: Amount = tx.output.iter().map(|o| o.value).sum();
+        assert_eq!(tx.output.len(), 2);
+        assert_eq!(tx.output[1].value, Amount::from_sat(3_500));
+        assert_eq!(Amount::from_sat(10_000) - outputs, Amount::from_sat(500));
+
+        // Change below dust goes to the fee instead of making the transaction non-standard.
+        let tx = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(9_400),
+            address.clone(),
+            Amount::from_sat(500),
+            &[],
+            std::slice::from_ref(&input),
+            sign,
+        )
+        .unwrap();
+
+        assert_eq!(tx.output.len(), 1);
+        assert_eq!(tx.output[0].value, Amount::from_sat(9_400));
+
+        // The inputs must cover the amount and the fee.
+        let err = create_unilateral_exit_transaction(
+            address.clone(),
+            Amount::from_sat(9_600),
+            address,
+            Amount::from_sat(500),
+            &[],
+            &[input],
+            sign,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn condition_witness_elements_decode_encoded_witness() {
+        let elements = vec![
+            b"preimage".to_vec(),
+            Vec::new(),
+            vec![0; 253],
+            vec![1, 2, 3, 4],
+        ];
+        let mut input = psbt::Input::default();
+
+        input.unknown.insert(
+            psbt::raw::Key {
+                type_value: 222,
+                key: VTXO_CONDITION_KEY.to_vec(),
+            },
+            crate::intent::encode_witness(&elements),
+        );
+
+        assert_eq!(condition_witness_elements(&input).unwrap(), elements);
+    }
+
+    #[test]
+    fn unilateral_exit_txids_for_linear_chain_are_parent_first() {
+        let commitment = txid(1);
+        let tree = txid(2);
+        let ark = txid(3);
+
+        let branch = exit_branch(
+            vec![
+                chain(commitment, server::ChainedTxType::Commitment, []),
+                chain(tree, server::ChainedTxType::Tree, [commitment]),
+                chain(ark, server::ChainedTxType::Ark, [tree]),
+            ],
+            ark,
+        );
+
+        assert_eq!(branch, vec![tree, ark]);
+    }
+
+    #[test]
+    fn unilateral_exit_txids_deduplicate_merged_ancestor_dag() {
+        let commitment = txid(1);
+        let left = txid(2);
+        let right = txid(3);
+        let merge = txid(4);
+        let ark = txid(5);
+
+        let branch = exit_branch(
+            vec![
+                chain(commitment, server::ChainedTxType::Commitment, []),
+                chain(left, server::ChainedTxType::Tree, [commitment]),
+                chain(right, server::ChainedTxType::Tree, [commitment]),
+                chain(merge, server::ChainedTxType::Checkpoint, [left, right]),
+                chain(ark, server::ChainedTxType::Ark, [merge]),
+            ],
+            ark,
+        );
+
+        assert_eq!(branch, vec![left, right, merge, ark]);
+    }
+
+    #[test]
+    fn unilateral_exit_txids_avoid_exponential_path_enumeration() {
+        let commitment = txid(1);
+        let a1 = txid(2);
+        let b1 = txid(3);
+        let m1 = txid(4);
+        let a2 = txid(5);
+        let b2 = txid(6);
+        let m2 = txid(7);
+        let ark = txid(8);
+
+        let branch = exit_branch(
+            vec![
+                chain(commitment, server::ChainedTxType::Commitment, []),
+                chain(a1, server::ChainedTxType::Tree, [commitment]),
+                chain(b1, server::ChainedTxType::Tree, [commitment]),
+                chain(m1, server::ChainedTxType::Checkpoint, [a1, b1]),
+                chain(a2, server::ChainedTxType::Tree, [m1]),
+                chain(b2, server::ChainedTxType::Tree, [m1]),
+                chain(m2, server::ChainedTxType::Checkpoint, [a2, b2]),
+                chain(ark, server::ChainedTxType::Ark, [m2]),
+            ],
+            ark,
+        );
+
+        assert_eq!(branch, vec![a1, b1, m1, a2, b2, m2, ark]);
+    }
+
+    #[test]
+    fn unilateral_exit_txids_reject_cycles() {
+        let a = txid(1);
+        let b = txid(2);
+
+        let err = build_unilateral_exit_tree_txids(
+            &server::VtxoChains {
+                inner: vec![
+                    chain(a, server::ChainedTxType::Ark, [b]),
+                    chain(b, server::ChainedTxType::Checkpoint, [a]),
+                ],
+            },
+            a,
+        )
+        .expect_err("cycle should be rejected");
+
+        assert!(err.to_string().contains("cycle"));
+    }
 }
