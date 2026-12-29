@@ -112,7 +112,7 @@ jobs:
           node regtest/regtest.mjs rpc getblockcount 2>&1 || echo "(getblockcount failed)"
           echo "=== auto-miner ticks ==="
           docker logs bitcoin-miner 2>&1 | tail -40 || echo "(bitcoin-miner not found)"
-          for c in bitcoin fulcrum mempool_web nbxplorer arkd arkd-wallet emulator; do
+          for c in bitcoin fulcrum mempool_api mempool_web nbxplorer arkd arkd-wallet emulator; do
             echo "=== docker logs $c ==="
             docker logs "$c" 2>&1 || echo "(container $c not found)"
             echo "=== end $c ==="
