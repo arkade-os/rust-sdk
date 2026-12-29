@@ -619,6 +619,18 @@ pub struct GetPendingTxResponse {
     #[prost(message, repeated, tag = "1")]
     pub pending_txs: ::prost::alloc::vec::Vec<PendingTx>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SubmitOnchainTxRequest {
+    /// Base64 PSBT, signed by every cosigner but the server.
+    #[prost(string, tag = "1")]
+    pub tx: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SubmitOnchainTxResponse {
+    /// Txid of the broadcasted tx.
+    #[prost(string, tag = "1")]
+    pub txid: ::prost::alloc::string::String,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetTransactionsStreamRequest {}
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1005,6 +1017,27 @@ pub mod ark_service_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("ark.v1.ArkService", "GetPendingTx"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// SubmitOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the
+        /// server, like boarding utxos. Inputs to cosign must be confirmed, reveal their
+        /// taptree, be signed by every other cosigner with sighash ALL or DEFAULT, and have
+        /// their exit path still far from maturing. Other inputs are left as is, but must
+        /// be fully signed. A utxo is cosigned once: the tx can't be replaced, fee bump it
+        /// with CPFP.
+        pub async fn submit_onchain_tx(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SubmitOnchainTxRequest>,
+        ) -> std::result::Result<tonic::Response<super::SubmitOnchainTxResponse>, tonic::Status>
+        {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/ark.v1.ArkService/SubmitOnchainTx");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("ark.v1.ArkService", "SubmitOnchainTx"));
             self.inner.unary(req, path, codec).await
         }
         /// GetTransactionsStream is a server-side streaming RPC that allows clients to receive

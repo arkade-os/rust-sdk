@@ -1178,6 +1178,35 @@ fn decode_csv_multisig_script(
     (builder.into_script() == *script).then_some((sequence, pubkeys))
 }
 
+/// The error name that an arkd error message starts with (e.g. `INVALID_ARK_PSBT` from
+/// `INVALID_ARK_PSBT (1): ...`), refusing loose substring matches.
+pub fn error_name(msg: &str) -> Option<&str> {
+    let rest = msg.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_uppercase() && c != '_')
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+
+    let token = &rest[..end];
+    let after = &rest[end..];
+    let valid_boundary = after.is_empty() || after.starts_with(':') || has_code_suffix(after);
+    valid_boundary.then_some(token)
+}
+
+fn has_code_suffix(after: &str) -> bool {
+    let Some(rest) = after.strip_prefix(" (") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    let after_digits = &rest[digits..];
+    after_digits == ")" || after_digits.starts_with("):")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
