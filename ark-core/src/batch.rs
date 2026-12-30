@@ -830,6 +830,7 @@ pub fn prepare_delegate_psbts_at(
                 },
                 bytes,
             );
+            crate::renew::reveal_arkade_tweaks(proof_input, intent_inputs[i - 1].arkade_tweaks());
             proof_input.tap_scripts =
                 BTreeMap::from_iter([(control_block, (script, taproot::LeafVersion::TapScript))]);
         };

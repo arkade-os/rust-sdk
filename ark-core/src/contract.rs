@@ -1,4 +1,9 @@
 use crate::boarding_output::BoardingOutput;
+use crate::unified_htlc::Rail;
+use crate::unified_htlc::UnifiedHtlcOptions;
+use crate::unified_htlc::UnifiedHtlcPath;
+use crate::unified_htlc::UnifiedHtlcScript;
+use crate::unified_htlc::UNIFIED_HTLC_V1;
 use crate::vhtlc::NonInteractiveParameters;
 use crate::vhtlc::VhtlcOptions;
 use crate::vtxo::Vtxo;
@@ -51,6 +56,10 @@ impl ContractType {
     pub fn vhtlc_v2() -> Self {
         Self("vhtlc-v2".to_string())
     }
+
+    pub fn unified_htlc_v1() -> Self {
+        Self(UNIFIED_HTLC_V1.to_string())
+    }
 }
 
 impl fmt::Display for ContractType {
@@ -98,11 +107,11 @@ pub enum SpendPathKind {
     VhtlcUnilateralClaim,
     VhtlcUnilateralRefund,
     VhtlcUnilateralRefundWithoutReceiver,
-    /// Emulator covenant leaf; needs the emulator's co-signature on top of the server's.
+    /// Covenant leaf; [`SpendSelection::covenant_signer`] says who runs its Arkade Script.
     VhtlcNonInteractiveClaim,
-    /// Emulator covenant leaf; needs the emulator's co-signature on top of the server's.
+    /// Covenant leaf; [`SpendSelection::covenant_signer`] says who runs its Arkade Script.
     VhtlcNonInteractiveRefund,
-    /// Emulator covenant leaf; needs the emulator's co-signature on top of the server's.
+    /// Covenant leaf; [`SpendSelection::covenant_signer`] says who runs its Arkade Script.
     VhtlcNonInteractiveRefundWithoutReceiver,
     Custom(String),
 }
@@ -147,15 +156,31 @@ impl SpendPath {
     }
 }
 
+/// Who runs a covenant leaf's Arkade Script, and signs with a key tweaked by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CovenantSigner {
+    /// An emulator, on top of the server's own signature. The spend goes through the emulator.
+    #[default]
+    Emulator,
+    /// The server itself (arkd v0.9.27 or later). The spend goes straight to it.
+    Operator,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpendSelection {
     pub path: SpendPath,
     pub sequence: Option<Sequence>,
     pub locktime: Option<absolute::LockTime>,
     pub extra_witness: Vec<Vec<u8>>,
-    /// The arkade script an emulator must evaluate before co-signing this leaf. `Some` only for
-    /// covenant leaves, which must be submitted through the emulator instead of arkd.
+    /// The Arkade Script that [`Self::covenant_signer`] must run before signing this leaf. `Some`
+    /// only for covenant leaves.
     pub arkade_script: Option<ScriptBuf>,
+    /// Only meaningful for covenant leaves.
+    pub covenant_signer: CovenantSigner,
+    /// The hashes of the Arkade Scripts that tweak the server's key in the *other* leaves of the
+    /// tree. The spend must reveal them (see [`crate::renew::ARKADE_TWEAK_KEY`]), or the server
+    /// refuses the tree, even for a leaf that is not a covenant.
+    pub arkade_tweaks: Vec<[u8; 32]>,
 }
 
 impl SpendSelection {
@@ -166,6 +191,8 @@ impl SpendSelection {
             locktime: None,
             extra_witness: Vec::new(),
             arkade_script: None,
+            covenant_signer: CovenantSigner::default(),
+            arkade_tweaks: Vec::new(),
         }
     }
 
@@ -186,6 +213,16 @@ impl SpendSelection {
 
     pub fn with_arkade_script(mut self, arkade_script: ScriptBuf) -> Self {
         self.arkade_script = Some(arkade_script);
+        self
+    }
+
+    pub fn with_covenant_signer(mut self, covenant_signer: CovenantSigner) -> Self {
+        self.covenant_signer = covenant_signer;
+        self
+    }
+
+    pub fn with_arkade_tweaks(mut self, arkade_tweaks: Vec<[u8; 32]>) -> Self {
+        self.arkade_tweaks = arkade_tweaks;
         self
     }
 
@@ -595,7 +632,12 @@ impl ContractSpec for VhtlcContract {
     ) -> Result<SpendSelection, Error> {
         let script = crate::vhtlc::VhtlcScript::new(self.options.clone(), ctx.network())
             .map_err(|e| Error::ad_hoc(format!("failed to build vhtlc: {e}")))?;
-        vhtlc_select_path(&script, &self.options, path_ctx)
+        vhtlc_select_path(
+            &vhtlc_spend_paths(&script)?,
+            &CovenantScripts::of_vhtlc(&script),
+            &self.options,
+            path_ctx,
+        )
     }
 }
 
@@ -657,7 +699,166 @@ impl ContractSpec for VhtlcV2Contract {
         ctx: &ContractContext,
         path_ctx: &PathContext,
     ) -> Result<SpendSelection, Error> {
-        vhtlc_select_path(&self.script(ctx)?, &self.options, path_ctx)
+        let script = self.script(ctx)?;
+        vhtlc_select_path(
+            &vhtlc_spend_paths(&script)?,
+            &CovenantScripts::of_vhtlc(&script),
+            &self.options,
+            path_ctx,
+        )
+    }
+}
+
+/// Version 1 of the unified HTLC, see [`crate::unified_htlc`].
+///
+/// Its covenant leaves are signed by the server alone, so spending them needs no emulator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedHtlcContract {
+    pub options: UnifiedHtlcOptions,
+}
+
+impl UnifiedHtlcContract {
+    pub fn script(&self) -> Result<UnifiedHtlcScript, Error> {
+        UnifiedHtlcScript::new(self.options.clone())
+    }
+
+    /// The address that funds the HTLC: an Arkade address or a Bitcoin one, by its rail.
+    pub fn address(&self, network: Network) -> Result<String, Error> {
+        let script = self.script()?;
+        Ok(match self.options.rail {
+            Rail::Arkade => script.ark_address(network).to_string(),
+            Rail::Bitcoin { .. } => script.onchain_address(network).to_string(),
+        })
+    }
+
+    /// The terms its leaves share with a VHTLC's.
+    fn vhtlc_options(&self) -> VhtlcOptions {
+        VhtlcOptions {
+            sender: self.options.sender,
+            receiver: self.options.receiver,
+            server: self.options.operator,
+            preimage_hash: self.options.preimage_hash,
+            refund_locktime: self.options.refund_locktime,
+            unilateral_claim_delay: self.options.claim_delay,
+            unilateral_refund_delay: self.options.joint_refund_delay,
+            unilateral_refund_without_receiver_delay: self.options.solo_refund_delay,
+        }
+    }
+}
+
+impl ContractSpec for UnifiedHtlcContract {
+    const VERSION: u32 = 1;
+
+    fn contract_type() -> ContractType {
+        ContractType::unified_htlc_v1()
+    }
+
+    fn script_pubkey(&self, _: &ContractContext) -> Result<ScriptBuf, Error> {
+        Ok(self.script()?.script_pubkey())
+    }
+
+    fn spendable_paths(&self, _: &ContractContext) -> Result<Vec<SpendPath>, Error> {
+        unified_htlc_spend_paths(&self.script()?)
+    }
+
+    fn spendable_selections(&self, _: &ContractContext) -> Result<Vec<SpendSelection>, Error> {
+        let script = self.script()?;
+        Ok(
+            vhtlc_spendable_selections(unified_htlc_spend_paths(&script)?, &self.vhtlc_options())
+                .into_iter()
+                .map(|selection| signed_by_operator(selection, &script))
+                .collect(),
+        )
+    }
+
+    fn tapscripts(&self, _: &ContractContext) -> Result<Vec<ScriptBuf>, Error> {
+        Ok(self.script()?.tapscripts().to_vec())
+    }
+
+    fn participant_keys(&self) -> Vec<XOnlyPublicKey> {
+        vec![self.options.sender, self.options.receiver]
+    }
+
+    fn select_path(
+        &self,
+        _: &ContractContext,
+        path_ctx: &PathContext,
+    ) -> Result<SpendSelection, Error> {
+        let script = self.script()?;
+        let covenants = CovenantScripts {
+            claim: script
+                .arkade_script(UnifiedHtlcPath::NonInteractiveClaim)
+                .cloned(),
+            refund: script
+                .arkade_script(UnifiedHtlcPath::NonInteractiveRefund)
+                .cloned(),
+        };
+        let selection = vhtlc_select_path(
+            &unified_htlc_spend_paths(&script)?,
+            &covenants,
+            &self.vhtlc_options(),
+            path_ctx,
+        )?;
+        Ok(signed_by_operator(selection, &script))
+    }
+}
+
+fn unified_htlc_path_kind(path: UnifiedHtlcPath) -> SpendPathKind {
+    match path {
+        UnifiedHtlcPath::NonInteractiveClaim => SpendPathKind::VhtlcNonInteractiveClaim,
+        UnifiedHtlcPath::NonInteractiveRefund => SpendPathKind::VhtlcNonInteractiveRefund,
+        UnifiedHtlcPath::NonInteractiveRefundWithoutReceiver => {
+            SpendPathKind::VhtlcNonInteractiveRefundWithoutReceiver
+        }
+        UnifiedHtlcPath::Claim => SpendPathKind::VhtlcClaim,
+        UnifiedHtlcPath::Refund => SpendPathKind::VhtlcRefund,
+        UnifiedHtlcPath::RefundWithoutReceiver => SpendPathKind::VhtlcRefundWithoutReceiver,
+        UnifiedHtlcPath::UnilateralClaim => SpendPathKind::VhtlcUnilateralClaim,
+        UnifiedHtlcPath::UnilateralRefund => SpendPathKind::VhtlcUnilateralRefund,
+        UnifiedHtlcPath::UnilateralRefundWithoutReceiver => {
+            SpendPathKind::VhtlcUnilateralRefundWithoutReceiver
+        }
+    }
+}
+
+fn unified_htlc_spend_paths(script: &UnifiedHtlcScript) -> Result<Vec<SpendPath>, Error> {
+    UnifiedHtlcPath::ALL
+        .into_iter()
+        .map(|path| {
+            let (tapscript, control_block) = script.spend_info(path)?;
+            Ok(SpendPath::new(
+                unified_htlc_path_kind(path),
+                tapscript,
+                control_block,
+            ))
+        })
+        .collect()
+}
+
+/// Add what the operator needs to accept a spend of a unified HTLC.
+fn signed_by_operator(selection: SpendSelection, script: &UnifiedHtlcScript) -> SpendSelection {
+    let arkade_tweaks = UnifiedHtlcPath::ALL
+        .into_iter()
+        .find(|path| unified_htlc_path_kind(*path) == selection.path.kind)
+        .map(|path| script.arkade_tweaks(path))
+        .unwrap_or_default();
+    selection
+        .with_covenant_signer(CovenantSigner::Operator)
+        .with_arkade_tweaks(arkade_tweaks)
+}
+
+/// The Arkade Scripts behind an HTLC's covenant leaves, `None` if it has none.
+struct CovenantScripts {
+    claim: Option<ScriptBuf>,
+    refund: Option<ScriptBuf>,
+}
+
+impl CovenantScripts {
+    fn of_vhtlc(script: &crate::vhtlc::VhtlcScript) -> Self {
+        Self {
+            claim: script.non_interactive_claim_arkade_script(),
+            refund: script.non_interactive_refund_arkade_script(),
+        }
     }
 }
 
@@ -670,13 +871,13 @@ struct VhtlcLeafNeeds {
     preimage: bool,
     cltv: Option<absolute::LockTime>,
     csv: Option<Sequence>,
-    /// For covenant leaves, the arkade script the emulator evaluates.
+    /// For covenant leaves, the Arkade Script their signer runs.
     arkade_script: Option<ScriptBuf>,
 }
 
 fn vhtlc_leaf_needs(
     kind: &SpendPathKind,
-    script: &crate::vhtlc::VhtlcScript,
+    covenants: &CovenantScripts,
     options: &VhtlcOptions,
 ) -> Option<VhtlcLeafNeeds> {
     let cltv = absolute::LockTime::from_consensus(options.refund_locktime);
@@ -719,21 +920,16 @@ fn vhtlc_leaf_needs(
             Some(options.unilateral_refund_without_receiver_delay),
             None,
         ),
-        SpendPathKind::VhtlcNonInteractiveClaim => needs(
-            true,
-            Vec::new(),
-            true,
-            None,
-            None,
-            script.non_interactive_claim_arkade_script(),
-        ),
+        SpendPathKind::VhtlcNonInteractiveClaim => {
+            needs(true, Vec::new(), true, None, None, covenants.claim.clone())
+        }
         SpendPathKind::VhtlcNonInteractiveRefund => needs(
             true,
             vec![receiver],
             false,
             None,
             None,
-            script.non_interactive_refund_arkade_script(),
+            covenants.refund.clone(),
         ),
         SpendPathKind::VhtlcNonInteractiveRefundWithoutReceiver => needs(
             true,
@@ -741,7 +937,7 @@ fn vhtlc_leaf_needs(
             false,
             Some(cltv),
             None,
-            script.non_interactive_refund_arkade_script(),
+            covenants.refund.clone(),
         ),
         SpendPathKind::Forfeit
         | SpendPathKind::Exit
@@ -753,10 +949,11 @@ fn vhtlc_leaf_needs(
 /// Pick a VHTLC leaf: [`PathContext::path`] if set, else the first of claim, refund and refund
 /// without receiver (or their unilateral counterparts) the spender can complete.
 ///
-/// The covenant leaves are only used when named, since they must be submitted through the
-/// emulator. A leaf whose CLTV has not matured is refused here, before the server would.
+/// The covenant leaves are only used when named, since they pin where the funds go. A leaf whose
+/// CLTV has not matured is refused here, before the server would.
 fn vhtlc_select_path(
-    script: &crate::vhtlc::VhtlcScript,
+    paths: &[SpendPath],
+    covenants: &CovenantScripts,
     options: &VhtlcOptions,
     path_ctx: &PathContext,
 ) -> Result<SpendSelection, Error> {
@@ -774,11 +971,10 @@ fn vhtlc_select_path(
         ],
     };
 
-    let paths = vhtlc_spend_paths(script)?;
     let mut refusals = Vec::new();
     for kind in candidates {
         let path = paths.iter().find(|path| path.kind == kind);
-        let needs = vhtlc_leaf_needs(&kind, script, options);
+        let needs = vhtlc_leaf_needs(&kind, covenants, options);
         let (Some(path), Some(needs)) = (path, needs) else {
             refusals.push(format!("{kind:?}: not a leaf of this VHTLC"));
             continue;
@@ -872,7 +1068,7 @@ fn vhtlc_spend_paths(script: &crate::vhtlc::VhtlcScript) -> Result<Vec<SpendPath
 }
 
 /// The paths a wallet can complete on its own: the preimage-gated leaves need the preimage, and
-/// the covenant leaves need the emulator's co-signature, so neither is offered here.
+/// the covenant leaves need whoever runs their Arkade Script, so neither is offered here.
 fn vhtlc_spendable_selections(
     paths: Vec<SpendPath>,
     options: &VhtlcOptions,
@@ -1279,6 +1475,226 @@ mod tests {
                 contract.script(&ctx).unwrap().tapscripts()
             );
             assert_eq!(contract.tapscripts(&ctx).unwrap().len(), 9);
+        }
+    }
+
+    mod unified_htlc {
+        use super::*;
+        use crate::renew::ARKADE_TWEAK_KEY;
+        use crate::send::build_offchain_transactions;
+        use crate::send::tests::test_server_info;
+        use crate::send::SendReceiver;
+        use crate::send::VtxoInput;
+        use ark_script::arkade_script_hash;
+        use bitcoin::Amount;
+
+        const PREIMAGE: [u8; 32] = [7; 32];
+        const REFUND_LOCKTIME: u32 = 1_700_000_000;
+
+        fn contract(rail: Rail) -> UnifiedHtlcContract {
+            let vhtlc = vhtlc_contract().options;
+            let payout = |byte: u8| {
+                let mut bytes = vec![0x51, 0x20];
+                bytes.extend([byte; 32]);
+                ScriptBuf::from_bytes(bytes)
+            };
+            let units = Sequence::from_512_second_intervals;
+            let (claim_delay, solo_refund_delay, claim_fee_cap) = match rail {
+                Rail::Arkade => (units(1), units(3), Amount::ZERO),
+                Rail::Bitcoin { .. } => (units(3), units(2), Amount::from_sat(1_000)),
+            };
+            UnifiedHtlcContract {
+                options: UnifiedHtlcOptions {
+                    rail,
+                    sender: vhtlc.sender,
+                    receiver: vhtlc.receiver,
+                    operator: vhtlc.server,
+                    preimage_hash: ripemd160::Hash::from_byte_array(
+                        bitcoin::hashes::hash160::Hash::hash(&PREIMAGE).to_byte_array(),
+                    ),
+                    refund_locktime: REFUND_LOCKTIME,
+                    claim_delay,
+                    joint_refund_delay: units(2),
+                    solo_refund_delay,
+                    receiver_pk_script: payout(1),
+                    sender_pk_script: payout(2),
+                    min_claim: Amount::from_sat(1_000),
+                    claim_fee_cap,
+                },
+            }
+        }
+
+        fn bitcoin_rail() -> Rail {
+            Rail::Bitcoin {
+                min_exit_delay: Sequence::from_512_second_intervals(2),
+            }
+        }
+
+        fn select(path: SpendPathKind, collaborative: bool) -> SpendSelection {
+            let contract = contract(Rail::Arkade);
+            let path_ctx = PathContext {
+                collaborative,
+                now_unix_secs: u64::from(REFUND_LOCKTIME),
+                signers: contract.participant_keys(),
+                preimage: Some(PREIMAGE),
+                path: Some(path),
+                ..Default::default()
+            };
+            contract
+                .select_path(&ContractContext::new(Network::Regtest), &path_ctx)
+                .unwrap()
+        }
+
+        #[test]
+        fn every_leaf_selects_its_own_script() {
+            let script = contract(Rail::Arkade).script().unwrap();
+            for path in UnifiedHtlcPath::ALL {
+                let selection = select(unified_htlc_path_kind(path), !path.is_unilateral());
+
+                assert_eq!(&selection.path.script, script.tapscript(path), "{path:?}");
+                assert_eq!(
+                    selection.arkade_script.as_ref(),
+                    script.arkade_script(path),
+                    "{path:?}"
+                );
+                assert_eq!(selection.covenant_signer, CovenantSigner::Operator);
+                assert_eq!(selection.arkade_tweaks, script.arkade_tweaks(path));
+            }
+        }
+
+        #[test]
+        fn picks_leaves_like_a_vhtlc() {
+            let ctx = ContractContext::new(Network::Regtest);
+            let contract = contract(Rail::Arkade);
+            let (sender, receiver) = (contract.options.sender, contract.options.receiver);
+            let before = PathContext::collaborative(u64::from(REFUND_LOCKTIME) - 1);
+            let after = PathContext::collaborative(u64::from(REFUND_LOCKTIME));
+            let kind = |path_ctx: PathContext| {
+                contract
+                    .select_path(&ctx, &path_ctx)
+                    .map(|selection| selection.path.kind)
+            };
+
+            assert_eq!(
+                kind(
+                    before
+                        .clone()
+                        .with_signers(vec![receiver])
+                        .with_preimage(PREIMAGE)
+                )
+                .unwrap(),
+                SpendPathKind::VhtlcClaim
+            );
+            assert_eq!(
+                kind(before.clone().with_signers(vec![sender, receiver])).unwrap(),
+                SpendPathKind::VhtlcRefund
+            );
+            assert!(kind(before.with_signers(vec![sender])).is_err());
+            assert_eq!(
+                kind(after.clone().with_signers(vec![sender])).unwrap(),
+                SpendPathKind::VhtlcRefundWithoutReceiver
+            );
+            // The covenant refund needs no key, but is only used when named.
+            assert!(kind(after).is_err());
+        }
+
+        #[test]
+        fn offered_selections_carry_the_tweaks() {
+            let contract = contract(Rail::Arkade);
+            let selections = contract
+                .spendable_selections(&ContractContext::new(Network::Regtest))
+                .unwrap();
+            let kinds = selections
+                .iter()
+                .map(|selection| (selection.path.kind.clone(), selection.arkade_tweaks.len()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                kinds,
+                vec![
+                    (SpendPathKind::VhtlcRefund, 2),
+                    (SpendPathKind::VhtlcRefundWithoutReceiver, 2),
+                    (SpendPathKind::VhtlcUnilateralRefund, 0),
+                    (SpendPathKind::VhtlcUnilateralRefundWithoutReceiver, 0),
+                ]
+            );
+        }
+
+        #[test]
+        fn address_follows_the_rail() {
+            assert!(contract(Rail::Arkade)
+                .address(Network::Regtest)
+                .unwrap()
+                .starts_with("tark1"));
+            assert!(contract(bitcoin_rail())
+                .address(Network::Regtest)
+                .unwrap()
+                .starts_with("bcrt1p"));
+        }
+
+        #[test]
+        fn survives_storage() {
+            for rail in [Rail::Arkade, bitcoin_rail()] {
+                let contract = contract(rail);
+                let data = serde_json::to_value(&contract).unwrap();
+                assert_eq!(
+                    serde_json::from_value::<UnifiedHtlcContract>(data).unwrap(),
+                    contract
+                );
+            }
+        }
+
+        /// arkd refuses the taptree unless the spend reveals the other covenants' hashes.
+        #[test]
+        fn spends_reveal_the_other_covenants() {
+            let contract = contract(Rail::Arkade);
+            let ctx = ContractContext::new(Network::Regtest);
+            let script = contract.script().unwrap();
+            let hash = |path| arkade_script_hash(script.arkade_script(path).unwrap());
+            let claim = hash(UnifiedHtlcPath::NonInteractiveClaim);
+            let refund = hash(UnifiedHtlcPath::NonInteractiveRefund);
+
+            for (kind, revealed) in [
+                (SpendPathKind::VhtlcClaim, [claim, refund].concat()),
+                (SpendPathKind::VhtlcNonInteractiveClaim, refund.to_vec()),
+                (SpendPathKind::VhtlcRefund, [claim, refund].concat()),
+                (
+                    SpendPathKind::VhtlcRefundWithoutReceiver,
+                    [claim, refund].concat(),
+                ),
+                (SpendPathKind::VhtlcNonInteractiveRefund, claim.to_vec()),
+                (
+                    SpendPathKind::VhtlcNonInteractiveRefundWithoutReceiver,
+                    claim.to_vec(),
+                ),
+            ] {
+                let address = script.ark_address(Network::Regtest);
+                let input = VtxoInput::new_with_spend_selection(
+                    select(kind.clone(), true),
+                    contract.tapscripts(&ctx).unwrap(),
+                    script.script_pubkey(),
+                    Amount::from_sat(10_000),
+                    bitcoin::OutPoint::null(),
+                    Vec::new(),
+                );
+                let txs = build_offchain_transactions(
+                    &[SendReceiver::bitcoin(address, Amount::from_sat(10_000))],
+                    &address,
+                    &[input],
+                    &test_server_info(),
+                )
+                .unwrap();
+
+                let key = bitcoin::psbt::raw::Key {
+                    type_value: 222,
+                    key: ARKADE_TWEAK_KEY.to_vec(),
+                };
+                assert_eq!(
+                    txs.ark_tx.inputs[0].unknown.get(&key),
+                    Some(&revealed),
+                    "{kind:?}"
+                );
+                assert!(!txs.checkpoint_txs[0].inputs[0].unknown.contains_key(&key));
+            }
         }
     }
 }

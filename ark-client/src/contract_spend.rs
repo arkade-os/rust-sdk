@@ -1,4 +1,4 @@
-//! Spending the outputs of non-default contracts, such as VHTLCs, through their
+//! Spending the outputs of non-default contracts, such as VHTLCs and unified HTLCs, through their
 //! [`ContractSpec`] handler.
 //!
 //! The wallet's own send and settle flows only ever spend default, boarding and delegate
@@ -20,6 +20,7 @@ use crate::ContractSpendPlan;
 use crate::Error;
 use ark_core::contract::ContractSpec;
 use ark_core::contract::ContractState;
+use ark_core::contract::CovenantSigner;
 use ark_core::contract::PathContext;
 use ark_core::contract::SpendPathKind;
 use ark_core::contract::StoredContract;
@@ -86,7 +87,8 @@ pub struct ContractSpendOptions<'a> {
     pub path: Option<&'a SpendPathKind>,
     /// Signs for the contract keys the wallet does not hold. Offchain spends only.
     pub cosigner: Option<&'a dyn ExternalSigner>,
-    /// The emulator, needed to spend through a covenant leaf. Offchain spends only.
+    /// The emulator, needed to spend through a covenant leaf that it co-signs. A unified HTLC's
+    /// covenants are signed by the server, so they don't need it. Offchain spends only.
     pub introspector: Option<&'a IntrospectorClient>,
     /// The chain tip height, so a height-typed CLTV that has not matured is refused locally.
     pub block_height: Option<u32>,
@@ -122,9 +124,10 @@ where
     /// Spend the named outputs of tracked contracts offchain, draining them to `to_address`.
     ///
     /// Each output is spent through the leaf its contract's handler picks from `options` and
-    /// the keys the wallet holds, or through [`ContractSpendOptions::path`]. A covenant leaf is
-    /// submitted through [`ContractSpendOptions::introspector`]; it pins where the funds go, so
-    /// `to_address` must be that destination, and only one output can be spent at a time.
+    /// the keys the wallet holds, or through [`ContractSpendOptions::path`]. A covenant leaf pins
+    /// where the funds go, so `to_address` must be that destination, and only one output can be
+    /// spent at a time. A VHTLC's covenant leaf is submitted through
+    /// [`ContractSpendOptions::introspector`]; a unified HTLC's needs only the server.
     ///
     /// Swept outputs can't be spent offchain: use [`Self::settle_contract_vtxos`].
     pub async fn send_contract_vtxos(
@@ -148,9 +151,8 @@ where
 
         let covenant = inputs
             .iter()
-            .filter_map(|input| input.plan.selection.arkade_script.clone())
-            .collect::<Vec<_>>();
-        if !covenant.is_empty() && inputs.len() > 1 {
+            .find_map(|input| input.plan.selection.arkade_script.clone());
+        if covenant.is_some() && inputs.len() > 1 {
             return Err(Error::ad_hoc(
                 "a covenant leaf can only be spent on its own, one VTXO per transaction",
             ));
@@ -209,7 +211,20 @@ where
             self.sign_contract_input(psbt_input, msg, &extra_witnesses, options.cosigner, &secp)
         };
 
-        let ark_txid = if let Some(arkade_script) = covenant.into_iter().next() {
+        let is_emulated = covenant.is_some()
+            && inputs[0].plan.selection.covenant_signer == CovenantSigner::Emulator;
+        if let Some(arkade_script) = covenant {
+            let packet = Packet::new(vec![IntrospectorEntry {
+                vin: 0,
+                script: arkade_script,
+                witness: bitcoin::Witness::default(),
+            }])
+            .map_err(|e| Error::ad_hoc(format!("invalid introspector packet: {e}")))?;
+            add_packet_to_psbt(&mut ark_tx, &packet)
+                .map_err(|e| Error::ad_hoc(format!("failed to attach introspector packet: {e}")))?;
+        }
+
+        let ark_txid = if is_emulated {
             let introspector = options.introspector.ok_or_else(|| {
                 Error::ad_hoc("spending a covenant leaf needs the emulator (introspector)")
             })?;
@@ -231,14 +246,6 @@ where
             .ok_or_else(|| Error::ad_hoc(format!("Ark tx {funding_txid} not found")))?;
 
             set_prev_ark_tx(&mut ark_tx, 0, &funding_tx).map_err(Error::from)?;
-            let packet = Packet::new(vec![IntrospectorEntry {
-                vin: 0,
-                script: arkade_script,
-                witness: bitcoin::Witness::default(),
-            }])
-            .map_err(|e| Error::ad_hoc(format!("invalid introspector packet: {e}")))?;
-            add_packet_to_psbt(&mut ark_tx, &packet)
-                .map_err(|e| Error::ad_hoc(format!("failed to attach introspector packet: {e}")))?;
 
             sign_ark_transaction(sign_fn, &mut ark_tx, 0)
                 .map_err(Error::from)
@@ -334,7 +341,7 @@ where
             .any(|input| input.plan.selection.arkade_script.is_some())
         {
             return Err(Error::ad_hoc(
-                "a covenant leaf can only be spent offchain, through the emulator",
+                "a covenant leaf can only be spent offchain, not in a batch",
             ));
         }
 
