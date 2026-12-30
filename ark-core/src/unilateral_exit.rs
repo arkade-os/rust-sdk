@@ -819,6 +819,9 @@ pub struct SelectedUtxo {
 pub struct UtxoCoinSelection {
     pub selected_utxos: Vec<SelectedUtxo>,
     pub total_selected: Amount,
+    /// What is left of `total_selected` after the requested amount.
+    ///
+    /// Informational: [`build_anchor_tx`] computes the change itself.
     pub change_amount: Amount,
 }
 
@@ -854,14 +857,12 @@ where
     let UtxoCoinSelection {
         selected_utxos,
         total_selected,
-        change_amount,
+        ..
     } = select_coins_fn(fee)?;
 
-    if total_selected < fee {
-        return Err(Error::coin_select(format!(
-            "insufficient coins selected to cover {fee} fee"
-        )));
-    }
+    let change_amount = total_selected.checked_sub(fee).ok_or_else(|| {
+        Error::coin_select(format!("insufficient coins selected to cover {fee} fee"))
+    })?;
 
     // Build inputs and outputs.
     let mut inputs = vec![anchor];
@@ -872,10 +873,20 @@ where
         sequences.push(Sequence::MAX);
     }
 
-    let outputs = vec![TxOut {
-        value: change_amount,
-        script_pubkey: change_address.script_pubkey(),
-    }];
+    // Nodes don't relay change below the dust limit. A transaction needs at least one output, so
+    // replace it with an empty OP_RETURN and leave the remainder to the fee.
+    let change_script_pubkey = change_address.script_pubkey();
+    let output = if change_amount >= change_script_pubkey.minimal_non_dust() {
+        TxOut {
+            value: change_amount,
+            script_pubkey: change_script_pubkey,
+        }
+    } else {
+        TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::new_op_return([]),
+        }
+    };
 
     // Create PSBT.
     let mut psbt = Psbt::from_unsigned_tx(Transaction {
@@ -891,7 +902,7 @@ where
                 witness: Witness::new(),
             })
             .collect(),
-        output: outputs,
+        output: vec![output],
     })
     .map_err(|e| Error::transaction(format!("Failed to create PSBT: {e}")))?;
 
@@ -1192,5 +1203,54 @@ mod tests {
         .expect_err("cycle should be rejected");
 
         assert!(err.to_string().contains("cycle"));
+    }
+
+    /// The only output of a fee bump whose selected coins exceed the fee by `excess`.
+    fn anchor_tx_output(change_address: &Address, excess: Amount) -> TxOut {
+        let parent = Transaction {
+            version: transaction::Version::non_standard(3),
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![anchor_output()],
+        };
+
+        let psbt = build_anchor_tx(&parent, change_address.clone(), 2.0, |fee| {
+            Ok(UtxoCoinSelection {
+                selected_utxos: vec![SelectedUtxo {
+                    outpoint: OutPoint::new(txid(2), 0),
+                    amount: fee + excess,
+                    address: change_address.clone(),
+                }],
+                total_selected: fee + excess,
+                change_amount: excess,
+            })
+        })
+        .unwrap();
+
+        let [output] = psbt.unsigned_tx.output.as_slice() else {
+            panic!("expected one output");
+        };
+        output.clone()
+    }
+
+    #[test]
+    fn anchor_tx_has_no_dust_change() {
+        let secp = Secp256k1::new();
+        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+        let (pk, _) = kp.x_only_public_key();
+        let address = Address::p2tr(&secp, pk, None, bitcoin::Network::Regtest);
+        let dust_limit = address.script_pubkey().minimal_non_dust();
+
+        for excess in [Amount::ZERO, dust_limit - Amount::ONE_SAT] {
+            let output = anchor_tx_output(&address, excess);
+            assert_eq!(output.value, Amount::ZERO);
+            assert_eq!(output.script_pubkey, ScriptBuf::new_op_return([]));
+        }
+
+        for excess in [dust_limit, Amount::from_sat(10_000)] {
+            let output = anchor_tx_output(&address, excess);
+            assert_eq!(output.value, excess);
+            assert_eq!(output.script_pubkey, address.script_pubkey());
+        }
     }
 }
