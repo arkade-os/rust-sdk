@@ -825,44 +825,80 @@ pub struct UtxoCoinSelection {
     pub change_amount: Amount,
 }
 
+/// The weight of a fee bump without the coins that pay for it: the transaction's own fields (42),
+/// the anchor input with its empty witness (165), and a P2TR output (172).
+const ANCHOR_TX_BASE_WEIGHT: Weight = Weight::from_wu(42 + 165 + P2TR_OUTPUT_WEIGHT.to_wu());
+
+const P2TR_OUTPUT_WEIGHT: Weight = Weight::from_wu(43 * 4);
+
+/// Nodes don't relay a version 3 child above this size.
+const MAX_ANCHOR_TX_VSIZE: u64 = 1_000;
+
+/// The weight of a P2TR key spend, with an explicit sighash type.
+const P2TR_KEY_SPEND_INPUT_WEIGHT: Weight = Weight::from_wu(41 * 4 + 67);
+
+/// The most that spending `utxo` with a single key adds to a transaction.
+fn key_spend_input_weight(utxo: &SelectedUtxo) -> Weight {
+    let script_pubkey = utxo.address.script_pubkey();
+    if script_pubkey.is_p2pkh() {
+        // The witness is empty, but still counted next to segwit inputs.
+        Weight::from_wu(148 * 4 + 1)
+    } else if script_pubkey.is_p2sh() {
+        // P2SH-P2WPKH
+        Weight::from_wu(64 * 4 + 108)
+    } else if script_pubkey.is_p2wpkh() {
+        Weight::from_wu(41 * 4 + 108)
+    } else {
+        P2TR_KEY_SPEND_INPUT_WEIGHT
+    }
+}
+
 /// Build an anchor transaction by spending a 0-value P2A output and adding another output to cover
 /// the transaction fees.
+///
+/// `select_coins_fn` gets the amount to cover. It is called again with a higher amount if the coins
+/// it returned don't also cover the fee for spending them.
 pub fn build_anchor_tx<F>(
     bumpable_tx: &Transaction,
     change_address: Address,
     fee_rate: f64,
-    select_coins_fn: F,
+    mut select_coins_fn: F,
 ) -> Result<Psbt, Error>
 where
-    F: FnOnce(Amount) -> Result<UtxoCoinSelection, Error>,
+    F: FnMut(Amount) -> Result<UtxoCoinSelection, Error>,
 {
     let anchor = find_anchor_outpoint(bumpable_tx)?;
 
-    // Estimate for the size of the bump transaction.
-    const P2TR_KEYSPEND_INPUT_WEIGHT: u64 = 57 * 4 + 64; // 292 weight units
-    const NESTED_P2WSH_INPUT_WEIGHT: u64 = 91 * 4 + 3 * 4; // 376 weight units
-    const P2TR_OUTPUT_WEIGHT: u64 = 43 * 4; // 172 weight units
+    let parent_vsize = bumpable_tx.weight().to_vbytes_ceil();
+    let fee_for = |coins_weight: Weight| {
+        let package_vsize = (ANCHOR_TX_BASE_WEIGHT + coins_weight).to_vbytes_ceil() + parent_vsize;
+        Amount::from_sat((package_vsize as f64 * fee_rate).ceil() as u64)
+    };
 
-    // We assume only one UTXO will be selected to have a correct estimate.
-    let estimated_weight = Weight::from_wu(
-        NESTED_P2WSH_INPUT_WEIGHT + P2TR_KEYSPEND_INPUT_WEIGHT + P2TR_OUTPUT_WEIGHT,
-    );
+    // The fee depends on the selected coins and coin selection depends on the fee. Start with the
+    // fee for one coin, and select again if the coins don't cover the fee for spending them. The
+    // fee grows every time, so this ends when the wallet runs out of coins at the latest.
+    let mut fee = fee_for(P2TR_KEY_SPEND_INPUT_WEIGHT);
+    let (selected_utxos, coins_weight, change_amount) = loop {
+        let UtxoCoinSelection {
+            selected_utxos,
+            total_selected,
+            ..
+        } = select_coins_fn(fee)?;
 
-    let child_vsize = estimated_weight.to_vbytes_ceil();
-    let package_size = child_vsize + bumpable_tx.weight().to_vbytes_ceil();
+        if total_selected < fee {
+            return Err(Error::coin_select(format!(
+                "insufficient coins selected to cover {fee} fee"
+            )));
+        }
 
-    let fee = Amount::from_sat((package_size as f64 * fee_rate).ceil() as u64);
-
-    // Use dependency to select coins to cover the fee.
-    let UtxoCoinSelection {
-        selected_utxos,
-        total_selected,
-        ..
-    } = select_coins_fn(fee)?;
-
-    let change_amount = total_selected.checked_sub(fee).ok_or_else(|| {
-        Error::coin_select(format!("insufficient coins selected to cover {fee} fee"))
-    })?;
+        let coins_weight = selected_utxos.iter().map(key_spend_input_weight).sum();
+        let needed_fee = fee_for(coins_weight);
+        if let Some(change_amount) = total_selected.checked_sub(needed_fee) {
+            break (selected_utxos, coins_weight, change_amount);
+        }
+        fee = needed_fee;
+    };
 
     // Build inputs and outputs.
     let mut inputs = vec![anchor];
@@ -887,6 +923,16 @@ where
             script_pubkey: ScriptBuf::new_op_return([]),
         }
     };
+
+    let weight = ANCHOR_TX_BASE_WEIGHT - P2TR_OUTPUT_WEIGHT + output.weight() + coins_weight;
+    let vsize = weight.to_vbytes_ceil();
+    if vsize > MAX_ANCHOR_TX_VSIZE {
+        return Err(Error::coin_select(format!(
+            "a fee bump with {} coins is too large to relay: {vsize} of at most \
+             {MAX_ANCHOR_TX_VSIZE} vbytes",
+            selected_utxos.len()
+        )));
+    }
 
     // Create PSBT.
     let mut psbt = Psbt::from_unsigned_tx(Transaction {
@@ -1252,5 +1298,108 @@ mod tests {
             assert_eq!(output.value, excess);
             assert_eq!(output.script_pubkey, address.script_pubkey());
         }
+    }
+
+    #[test]
+    fn anchor_tx_pays_for_every_selected_coin() {
+        const FEE_RATE: f64 = 2.0;
+        // Worth more than it costs to spend, but it takes several to pay for the package.
+        const COIN: Amount = Amount::from_sat(400);
+
+        let secp = Secp256k1::new();
+        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+        let (pk, _) = kp.x_only_public_key();
+        let address = Address::p2tr(&secp, pk, None, bitcoin::Network::Regtest);
+        let parent = Transaction {
+            version: transaction::Version::non_standard(3),
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: std::iter::repeat_n(
+                TxOut {
+                    value: Amount::from_sat(10_000),
+                    script_pubkey: address.script_pubkey(),
+                },
+                12,
+            )
+            .chain([anchor_output()])
+            .collect(),
+        };
+
+        // Selects like the BDK wallet: one coin after the other until they reach the target.
+        let build = |wallet_coins: u64| {
+            build_anchor_tx(&parent, address.clone(), FEE_RATE, |target| {
+                let count = target.to_sat().div_ceil(COIN.to_sat());
+                if count > wallet_coins {
+                    return Err(Error::coin_select("insufficient funds"));
+                }
+                Ok(UtxoCoinSelection {
+                    selected_utxos: (0..count)
+                        .map(|vout| SelectedUtxo {
+                            outpoint: OutPoint::new(txid(2), vout as u32),
+                            amount: COIN,
+                            address: address.clone(),
+                        })
+                        .collect(),
+                    total_selected: COIN * count,
+                    change_amount: COIN * count - target,
+                })
+            })
+        };
+
+        let mut tx = build(10).unwrap().unsigned_tx;
+        let coins = tx.input.len() - 1;
+
+        for input in tx.input.iter_mut().skip(1) {
+            input.witness = Witness::from_slice(&[[0; 64]]);
+        }
+        let paid = COIN * coins as u64 - tx.output[0].value;
+        let package_vsize = tx.vsize() + parent.vsize();
+        assert!(
+            paid.to_sat() as f64 >= package_vsize as f64 * FEE_RATE,
+            "{paid} for {package_vsize} vbytes"
+        );
+
+        let err = build(coins as u64 - 1).unwrap_err();
+        assert!(err.to_string().contains("insufficient funds"), "{err}");
+    }
+
+    #[test]
+    fn anchor_tx_refuses_more_coins_than_nodes_relay() {
+        let secp = Secp256k1::new();
+        let kp = secp256k1::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+        let (pk, _) = kp.x_only_public_key();
+        let address = Address::p2tr(&secp, pk, None, bitcoin::Network::Regtest);
+        let parent = Transaction {
+            version: transaction::Version::non_standard(3),
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![anchor_output()],
+        };
+        let build = |coins: u32| {
+            build_anchor_tx(&parent, address.clone(), 1.0, |target| {
+                let amount = Amount::from_sat(1_000);
+                let total_selected = amount * u64::from(coins);
+                Ok(UtxoCoinSelection {
+                    selected_utxos: (0..coins)
+                        .map(|vout| SelectedUtxo {
+                            outpoint: OutPoint::new(txid(2), vout),
+                            amount,
+                            address: address.clone(),
+                        })
+                        .collect(),
+                    total_selected,
+                    change_amount: total_selected - target,
+                })
+            })
+        };
+
+        let mut tx = build(15).unwrap().unsigned_tx;
+        for input in tx.input.iter_mut().skip(1) {
+            input.witness = Witness::from_slice(&[[0; 65]]);
+        }
+        assert!(tx.vsize() as u64 <= MAX_ANCHOR_TX_VSIZE);
+
+        let err = build(16).unwrap_err();
+        assert!(err.to_string().contains("too large to relay"), "{err}");
     }
 }
