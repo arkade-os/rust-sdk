@@ -26,6 +26,14 @@ pub enum ArkServiceConfirmRegistrationError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`ark_service_submit_onchain_tx`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ArkServiceSubmitOnchainTxError {
+    DefaultResponse(models::Status),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`ark_service_delete_intent`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -187,6 +195,57 @@ pub async fn ark_service_confirm_registration(
         let content = resp.text().await?;
         let entity: Option<ArkServiceConfirmRegistrationError> =
             serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// SubmitOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,
+/// like boarding utxos. Inputs to cosign must be confirmed, reveal their taptree, be signed by
+/// every other cosigner with sighash ALL or DEFAULT, and have their exit path still far from
+/// maturing. Other inputs are left as is, but must be fully signed. A utxo is cosigned once: the
+/// tx can't be replaced, fee bump it with CPFP.
+pub async fn ark_service_submit_onchain_tx(
+    configuration: &configuration::Configuration,
+    submit_onchain_tx_request: models::SubmitOnchainTxRequest,
+) -> Result<models::SubmitOnchainTxResponse, Error<ArkServiceSubmitOnchainTxError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_submit_onchain_tx_request = submit_onchain_tx_request;
+
+    let uri_str = format!("{}/v1/tx/onchain/submit", configuration.base_path);
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.json(&p_submit_onchain_tx_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text().await?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::SubmitOnchainTxResponse`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::SubmitOnchainTxResponse`")))),
+        }
+    } else {
+        let content = resp.text().await?;
+        let entity: Option<ArkServiceSubmitOnchainTxError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,

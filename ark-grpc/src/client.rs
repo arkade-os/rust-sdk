@@ -491,6 +491,32 @@ impl Client {
         Ok(FinalizeOffchainTxResponse {})
     }
 
+    /// Ask the operator to cosign and broadcast an on-chain transaction spending UTXOs locked
+    /// with the server (such as boarding UTXOs).
+    ///
+    /// arkd cosigns **and broadcasts** the transaction in this single RPC. If the call returns an
+    /// error, check [`Error::is_cosign_rejected`]: only when it returns `true` did arkd definitely
+    /// reject the request before signing or broadcasting. On any other (ambiguous) failure — such
+    /// as `INTERNAL_ERROR`, timeouts, or transport errors — the transaction may already have been
+    /// broadcast, so the caller must check the chain for `psbt.unsigned_tx.compute_txid()` before
+    /// assuming it failed.
+    pub async fn submit_onchain_tx(&self, psbt: &Psbt) -> Result<Txid, Error> {
+        let encoded_tx = base64::engine::general_purpose::STANDARD.encode(psbt.serialize());
+
+        let res = self
+            .ark()?
+            .request(move |mut client| async move {
+                client
+                    .submit_onchain_tx(generated::ark::v1::SubmitOnchainTxRequest {
+                        tx: encoded_tx,
+                    })
+                    .await
+            })
+            .await?;
+
+        res.into_inner().txid.parse().map_err(Error::conversion)
+    }
+
     pub async fn get_pending_tx(
         &self,
         intent: ark_core::intent::Intent,

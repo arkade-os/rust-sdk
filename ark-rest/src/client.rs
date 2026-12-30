@@ -4,6 +4,7 @@ use crate::apis::ark_service_api::ark_service_delete_intent;
 use crate::apis::ark_service_api::ark_service_finalize_tx;
 use crate::apis::ark_service_api::ark_service_get_info;
 use crate::apis::ark_service_api::ark_service_register_intent;
+use crate::apis::ark_service_api::ark_service_submit_onchain_tx;
 use crate::apis::ark_service_api::ark_service_submit_signed_forfeit_txs;
 use crate::apis::ark_service_api::ark_service_submit_tree_nonces;
 use crate::apis::ark_service_api::ark_service_submit_tree_signatures;
@@ -323,6 +324,43 @@ impl Client {
         .await?;
 
         Ok(FinalizeOffchainTxResponse {})
+    }
+
+    /// Ask the operator to cosign and broadcast an on-chain transaction spending UTXOs locked
+    /// with the server (such as boarding UTXOs).
+    ///
+    /// arkd cosigns **and broadcasts** the transaction in this single RPC. If the call returns an
+    /// error, check [`Error::is_cosign_rejected`]: only when it returns `true` did arkd definitely
+    /// reject the request before signing or broadcasting. On any other (ambiguous) failure — such
+    /// as `INTERNAL_ERROR`, timeouts, or transport errors — the transaction may already have been
+    /// broadcast, so the caller must check the chain for `psbt.unsigned_tx.compute_txid()` before
+    /// assuming it failed.
+    pub async fn submit_onchain_tx(&self, psbt: &Psbt) -> Result<Txid, Error> {
+        let request = Self::encode_cosign_request(psbt);
+        let configuration = self.configuration()?;
+        let res = self
+            .guarded(async {
+                ark_service_submit_onchain_tx(&configuration, request)
+                    .await
+                    .map_err(Error::request)
+            })
+            .await?;
+
+        Self::decode_cosign_response(res)
+    }
+
+    fn encode_cosign_request(psbt: &Psbt) -> models::SubmitOnchainTxRequest {
+        let encoded_tx = base64::engine::general_purpose::STANDARD.encode(psbt.serialize());
+        models::SubmitOnchainTxRequest {
+            tx: Some(encoded_tx),
+        }
+    }
+
+    fn decode_cosign_response(res: models::SubmitOnchainTxResponse) -> Result<Txid, Error> {
+        let txid = res
+            .txid
+            .ok_or_else(|| Error::conversion("Cosign txid not received"))?;
+        txid.parse().map_err(Error::conversion)
     }
 
     pub async fn list_vtxos(&self, request: GetVtxosRequest) -> Result<ListVtxosResponse, Error> {
@@ -1076,5 +1114,58 @@ mod tests {
         // The hook only fires after a successful refetch.
         assert!(!err.is_server_info_changed());
         assert!(!hook_fired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cosign_request_and_response_json_shape() {
+        let psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        })
+        .unwrap();
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(psbt.serialize());
+
+        let req = Client::encode_cosign_request(&psbt);
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_json, serde_json::json!({ "tx": expected_b64 }));
+
+        let expected_txid = psbt.unsigned_tx.compute_txid();
+        let resp: models::SubmitOnchainTxResponse =
+            serde_json::from_value(serde_json::json!({ "txid": expected_txid.to_string() }))
+                .unwrap();
+        assert_eq!(Client::decode_cosign_response(resp).unwrap(), expected_txid);
+    }
+
+    #[test]
+    fn cosign_response_rejects_missing_or_invalid_txid_as_ambiguous() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "txid": "" }),
+            serde_json::json!({ "txid": "not-a-txid" }),
+        ] {
+            let resp: models::SubmitOnchainTxResponse = serde_json::from_value(body).unwrap();
+            let err = Client::decode_cosign_response(resp).unwrap_err();
+            assert!(!err.is_cosign_rejected());
+        }
+    }
+
+    #[tokio::test]
+    async fn cosign_transport_error_is_ambiguous() {
+        let client = Client::new("http://127.0.0.1:1".to_string()).unwrap();
+        let psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        })
+        .unwrap();
+
+        let err = client
+            .submit_onchain_tx(&psbt)
+            .await
+            .expect_err("closed port must fail");
+        assert!(!err.is_cosign_rejected());
     }
 }

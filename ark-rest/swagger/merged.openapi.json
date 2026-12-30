@@ -891,6 +891,26 @@
         "title": "SubmitTreeSignaturesResponse",
         "type": "object"
       },
+      "SubmitOnchainTxRequest": {
+        "title": "SubmitOnchainTxRequest",
+        "type": "object",
+        "properties": {
+          "tx": {
+            "type": "string",
+            "description": "Base64 PSBT, signed by every cosigner but the server."
+          }
+        }
+      },
+      "SubmitOnchainTxResponse": {
+        "title": "SubmitOnchainTxResponse",
+        "type": "object",
+        "properties": {
+          "txid": {
+            "type": "string",
+            "description": "Txid of the broadcasted tx."
+          }
+        }
+      },
       "SubmitTxRequest": {
         "title": "SubmitTxRequest",
         "type": "object",
@@ -2482,6 +2502,88 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/FinalizeTxResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tx/onchain/cosign": {
+      "post": {
+        "tags": [
+          "ArkService"
+        ],
+        "description": "SubmitOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,\nlike boarding utxos. Inputs to cosign must be confirmed, reveal their taptree, be signed by\nevery other cosigner with sighash ALL or DEFAULT, and have their exit path still far from\nmaturing. Other inputs are left as is, but must be fully signed.\nA utxo is cosigned once: the tx can't be replaced, fee bump it with CPFP.",
+        "operationId": "ArkService_SubmitOnchainTx2",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitOnchainTxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "a successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitOnchainTxResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tx/onchain/submit": {
+      "post": {
+        "tags": [
+          "ArkService"
+        ],
+        "description": "SubmitOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,\nlike boarding utxos. Inputs to cosign must be confirmed, reveal their taptree, be signed by\nevery other cosigner with sighash ALL or DEFAULT, and have their exit path still far from\nmaturing. Other inputs are left as is, but must be fully signed.\nA utxo is cosigned once: the tx can't be replaced, fee bump it with CPFP.",
+        "operationId": "ArkService_SubmitOnchainTx",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitOnchainTxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "a successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitOnchainTxResponse"
                 }
               }
             }
