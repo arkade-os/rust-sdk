@@ -87,6 +87,10 @@ jobs:
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - uses: Swatinem/rust-cache@v2
 
+      # With the latest dependencies, `bitcoin` 0.32.103 does not compile next to `wasm-bindgen`
+      # 0.2.131.
+      - name: Use minimal lockfile
+        run: cp Cargo-minimal.lock Cargo.lock
       - name: Build crates for WASM
         run: just build-wasm
 
@@ -124,5 +128,9 @@ jobs:
         run: brew install llvm
       - uses: Swatinem/rust-cache@v2
 
+      # With the latest dependencies, `bitcoin` 0.32.103 does not compile next to `wasm-bindgen`
+      # 0.2.131.
+      - name: Use minimal lockfile
+        run: cp Cargo-minimal.lock Cargo.lock
       - name: Build crates for WASM
         run: PATH="/opt/homebrew/opt/llvm/bin:$PATH" cargo build -p ark-core -p ark-rest --target wasm32-unknown-unknown
