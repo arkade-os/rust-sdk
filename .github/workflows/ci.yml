@@ -4,6 +4,11 @@ on:
   pull_request:
   merge_group:
 
+# A new push to a PR cancels the runs for its older commits. Merge queue runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
