@@ -94,6 +94,7 @@ pub use contract::MemoryContractStore;
 #[cfg(feature = "sqlite")]
 pub use contract::SqliteContractStore;
 pub use contract_spend::ContractSpendOptions;
+pub use contract_spend::CosignFee;
 pub use contract_spend::ExternalSigner;
 pub use error::Error;
 pub use fee_rate::clamp_provider_fee_rate;

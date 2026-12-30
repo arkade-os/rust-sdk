@@ -1,3 +1,4 @@
+use bitcoin::Txid;
 use std::error::Error as StdError;
 use std::fmt;
 
@@ -28,6 +29,8 @@ enum Kind {
     Wallet(WalletError),
     /// Ark server info changed while processing a request.
     ServerInfoChanged(ServerInfoChangedError),
+    /// The operator may or may not have broadcast an on-chain transaction it was asked to co-sign.
+    MaybeBroadcast(MaybeBroadcastError),
     /// An error thrown by a user of this library
     Consumer(ConsumerError),
 }
@@ -59,6 +62,11 @@ struct WalletError {
 
 #[derive(Debug)]
 struct ServerInfoChangedError;
+
+#[derive(Debug)]
+struct MaybeBroadcastError {
+    txid: Txid,
+}
 
 #[derive(Debug)]
 struct ConsumerError {
@@ -108,6 +116,24 @@ impl Error {
             .context(Error::new(Kind::ServerInfoChanged(ServerInfoChangedError)))
     }
 
+    pub(crate) fn maybe_broadcast(txid: Txid) -> Self {
+        Error::new(Kind::MaybeBroadcast(MaybeBroadcastError { txid }))
+    }
+
+    /// The transaction that the operator may have broadcast even though the call failed, see
+    /// [`crate::Client::cosign_contract_on_chain`].
+    ///
+    /// While this is `Some`, treat the inputs as spent until the chain tells otherwise.
+    pub fn maybe_broadcast_txid(&self) -> Option<Txid> {
+        let mut err = self;
+        loop {
+            if let Kind::MaybeBroadcast(err) = &err.inner.kind {
+                return Some(err.txid);
+            }
+            err = err.inner.cause.as_ref()?;
+        }
+    }
+
     pub fn is_server_info_changed(&self) -> bool {
         let mut err = self;
         loop {
@@ -151,6 +177,7 @@ impl Kind {
             | Kind::CoinSelect(_)
             | Kind::Wallet(_)
             | Kind::ServerInfoChanged(_)
+            | Kind::MaybeBroadcast(_)
             | Kind::Consumer(_) => false,
         }
     }
@@ -180,6 +207,7 @@ impl fmt::Display for Kind {
             Kind::CoinSelect(ref err) => err.fmt(f),
             Kind::Wallet(ref err) => err.fmt(f),
             Kind::ServerInfoChanged(ref err) => err.fmt(f),
+            Kind::MaybeBroadcast(ref err) => err.fmt(f),
             Kind::Consumer(ref err) => err.fmt(f),
         }
     }
@@ -218,6 +246,17 @@ impl fmt::Display for WalletError {
 impl fmt::Display for ServerInfoChangedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Ark server info changed while processing the request. Server info was refreshed, but the failed operation was not retried. Rebuild the request and retry if safe")
+    }
+}
+
+impl fmt::Display for MaybeBroadcastError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "transaction {} may have been broadcast by the operator: look for it on-chain before \
+             spending its inputs again",
+            self.txid
+        )
     }
 }
 

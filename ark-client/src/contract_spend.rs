@@ -29,6 +29,11 @@ use ark_core::introspector::packet::add_packet_to_psbt;
 use ark_core::introspector::packet::IntrospectorEntry;
 use ark_core::introspector::packet::Packet;
 use ark_core::introspector::prev_tx::set_prev_ark_tx;
+use ark_core::onchain_cosign::build_cosign_psbt;
+use ark_core::onchain_cosign::sign_cosign_psbt;
+use ark_core::onchain_cosign::unfinalize_wallet_input;
+use ark_core::onchain_cosign::CosignInput;
+use ark_core::onchain_cosign::FeeFunding;
 use ark_core::script::extract_checksig_pubkeys;
 use ark_core::script::spend_script;
 use ark_core::send::build_offchain_transactions;
@@ -53,6 +58,7 @@ use bitcoin::secp256k1::schnorr;
 use bitcoin::Address;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
+use bitcoin::Psbt;
 use bitcoin::ScriptBuf;
 use bitcoin::Sequence;
 use bitcoin::Transaction;
@@ -65,7 +71,7 @@ use std::collections::HashMap;
 
 /// Signs for contract keys the wallet does not hold, such as a VHTLC counterparty's.
 ///
-/// Only used for offchain spends; a batch spend signs with the wallet's keys alone.
+/// Not used in a batch spend, which signs with the wallet's keys alone.
 pub trait ExternalSigner: Send + Sync {
     /// The keys this signer can sign for.
     fn public_keys(&self) -> Vec<XOnlyPublicKey>;
@@ -85,13 +91,24 @@ pub struct ContractSpendOptions<'a> {
     pub preimage: Option<[u8; 32]>,
     /// The leaf to spend through. `None` lets the contract pick one.
     pub path: Option<&'a SpendPathKind>,
-    /// Signs for the contract keys the wallet does not hold. Offchain spends only.
+    /// Signs for the contract keys the wallet does not hold. Not supported in a batch.
     pub cosigner: Option<&'a dyn ExternalSigner>,
     /// The emulator, needed to spend through a covenant leaf that it co-signs. A unified HTLC's
     /// covenants are signed by the server, so they don't need it. Offchain spends only.
     pub introspector: Option<&'a IntrospectorClient>,
     /// The chain tip height, so a height-typed CLTV that has not matured is refused locally.
     pub block_height: Option<u32>,
+}
+
+/// Who pays the miner fee of [`Client::cosign_contract_on_chain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CosignFee {
+    /// The contract outputs: the payout is reduced by the fee. A unified HTLC's covenant claim
+    /// allows this up to its `claim_fee_cap`.
+    Deducted(Amount),
+    /// The client's on-chain wallet, which gets its change back. The payout is the full contract
+    /// value, as a unified HTLC's covenant refunds demand.
+    Wallet(Amount),
 }
 
 struct ContractInput {
@@ -503,7 +520,8 @@ where
         self.build_exit_branches(&vtxos).await
     }
 
-    /// Drain unrolled outputs of tracked contracts to `to_address` on-chain, paying `fee`.
+    /// Drain on-chain outputs of tracked contracts to `to_address` without the operator, paying
+    /// `fee`.
     ///
     /// Each output is spent through the unilateral leaf its contract's handler picks, or through
     /// [`ContractSpendOptions::path`]. The outputs must already be confirmed on-chain (see
@@ -568,71 +586,23 @@ where
         let now = u64::try_from(unix_now()?)
             .map_err(|_| Error::ad_hoc("system time is before the Unix epoch"))?;
 
-        // The server still knows unrolled VTXOs; we only ask it whether they carry assets. This is
-        // best effort: an exit must not depend on the server, so an output it no longer reports is
-        // not refused here.
-        let vtxos = self
-            .fetch_all_vtxos(GetVtxosRequest::new_for_outpoints(outpoints))
-            .await
-            .context("failed to fetch VTXOs")?;
-        for vtxo in &vtxos {
-            reject_assets(vtxo)?;
-        }
-
-        let cosigner_keys = options
-            .cosigner
-            .map(ExternalSigner::public_keys)
-            .unwrap_or_default();
-        let can_sign =
-            |key: &XOnlyPublicKey| cosigner_keys.contains(key) || self.keypair_by_pk(key).is_ok();
+        self.reject_on_chain_assets(outpoints).await?;
 
         let mut inputs = Vec::new();
         for outpoint in outpoints {
-            let tx = timeout_op(
-                self.inner.timeout,
-                self.blockchain().find_tx(&outpoint.txid),
-            )
-            .await??
-            .ok_or_else(|| {
-                Error::ad_hoc(format!(
-                    "VTXO {outpoint} is not on-chain yet: broadcast its exit tree first"
-                ))
-            })?;
-            let witness_utxo = usize::try_from(outpoint.vout)
-                .ok()
-                .and_then(|vout| tx.output.get(vout))
-                .cloned()
-                .ok_or_else(|| Error::ad_hoc(format!("no output {outpoint}")))?;
-
-            let stored = self
-                .tracked_contract(&witness_utxo.script_pubkey)?
-                .ok_or_else(|| {
-                    Error::ad_hoc(format!(
-                        "VTXO {outpoint} does not belong to a tracked contract"
-                    ))
-                })?;
+            let (witness_utxo, stored) = self.on_chain_contract_output(outpoint).await?;
 
             let mut path_ctx = PathContext::unilateral(now);
             path_ctx.block_height = options.block_height;
             path_ctx.preimage = options.preimage;
             path_ctx.path = options.path.cloned();
 
-            let plan = {
-                let state = self
-                    .state
-                    .read()
-                    .map_err(|_| Error::ad_hoc("client server state lock poisoned"))?;
-                let manager = state
-                    .contract_manager
-                    .lock()
-                    .map_err(|_| Error::ad_hoc("contract manager lock poisoned"))?;
-                manager
-                    .contract_spend(&stored, &can_sign, path_ctx)
-                    .with_context(|| format!("cannot spend VTXO {outpoint}"))?
-            };
+            let plan = self
+                .plan_contract_spend(&stored, path_ctx, &options)
+                .with_context(|| format!("cannot spend VTXO {outpoint}"))?;
             if plan.selection.arkade_script.is_some() {
                 return Err(Error::ad_hoc(format!(
-                    "VTXO {outpoint}: a covenant leaf can't be spent on-chain"
+                    "VTXO {outpoint}: a covenant leaf can't be spent on-chain without the operator"
                 )));
             }
 
@@ -720,6 +690,265 @@ where
             .collect();
 
         Ok((tx, prevouts))
+    }
+
+    /// Drain on-chain outputs of tracked contracts to `to_address` together with the operator,
+    /// without waiting for a CSV. The operator broadcasts the transaction.
+    ///
+    /// This spends the lockup of a unified HTLC on Bitcoin. Each output is spent through the
+    /// collaborative leaf its contract's handler picks, or through [`ContractSpendOptions::path`].
+    /// A covenant leaf pins where the funds go, so `to_address` must be that destination, and only
+    /// one output can be spent at a time.
+    ///
+    /// The operator needs arkd v0.9.28 or later. It refuses an output whose exit leaf is open or
+    /// about to open: use [`Self::send_contract_on_chain`] then. It also co-signs an output only
+    /// once, so the transaction can't be replaced; bump its fee with CPFP.
+    ///
+    /// # Errors
+    ///
+    /// The operator may broadcast the transaction and still fail to answer. The error's
+    /// [`Error::maybe_broadcast_txid`] is `Some` in that case, and also if the operator could not
+    /// broadcast it, for example because a CLTV that passed on the wall clock has not passed in
+    /// median time yet. With any other error, this call has not spent the outputs.
+    pub async fn cosign_contract_on_chain(
+        &self,
+        outpoints: &[OutPoint],
+        to_address: Address,
+        fee: CosignFee,
+        options: ContractSpendOptions<'_>,
+    ) -> Result<Txid, Error> {
+        check_outpoints(outpoints)?;
+        self.reject_on_chain_assets(outpoints).await?;
+
+        let now = u64::try_from(unix_now()?)
+            .map_err(|_| Error::ad_hoc("system time is before the Unix epoch"))?;
+        let mut inputs = Vec::new();
+        for outpoint in outpoints {
+            let (witness_utxo, stored) = self.on_chain_contract_output(outpoint).await?;
+
+            let status = timeout_op(
+                self.inner.timeout,
+                self.blockchain()
+                    .get_output_status(&outpoint.txid, outpoint.vout),
+            )
+            .await??;
+            if let Some(txid) = status.spend_txid {
+                return Err(Error::ad_hoc(format!(
+                    "output {outpoint} is already spent by {txid}"
+                )));
+            }
+
+            let mut path_ctx = PathContext::collaborative(now);
+            path_ctx.block_height = options.block_height;
+            path_ctx.preimage = options.preimage;
+            path_ctx.path = options.path.cloned();
+            let plan = self
+                .plan_contract_spend(&stored, path_ctx, &options)
+                .with_context(|| format!("cannot spend output {outpoint}"))?;
+
+            inputs.push(CosignInput {
+                outpoint: *outpoint,
+                witness_utxo,
+                selection: plan.selection,
+                tapscripts: plan.tapscripts,
+            });
+        }
+
+        let total = inputs
+            .iter()
+            .fold(Amount::ZERO, |acc, input| acc + input.witness_utxo.value);
+        let (CosignFee::Deducted(fee_amount) | CosignFee::Wallet(fee_amount)) = fee;
+        if fee_amount == Amount::ZERO {
+            return Err(Error::ad_hoc("the miner fee can't be zero"));
+        }
+        let (value, funding) = match fee {
+            CosignFee::Deducted(fee) => {
+                let value = total.checked_sub(fee).ok_or_else(|| {
+                    Error::ad_hoc(format!("fee ({fee}) exceeds the outputs' value ({total})"))
+                })?;
+                (value, None)
+            }
+            CosignFee::Wallet(fee) => (total, Some(self.fund_fee(fee)?)),
+        };
+        let payout = TxOut {
+            value,
+            script_pubkey: to_address.script_pubkey(),
+        };
+
+        let mut psbt = build_cosign_psbt(&inputs, payout, funding.as_ref())
+            .map_err(Error::from)
+            .context("failed to build on-chain transaction")?;
+
+        if funding.is_some() {
+            self.inner
+                .wallet
+                .sign(&mut psbt)
+                .context("failed to sign the fee inputs")?;
+            for input in psbt.inputs.iter_mut().skip(inputs.len()) {
+                unfinalize_wallet_input(input)
+                    .map_err(Error::from)
+                    .context("failed to sign the fee inputs")?;
+            }
+        }
+
+        // The builder already attached the condition witnesses.
+        let no_extra_witness = HashMap::new();
+        let secp = Secp256k1::new();
+        sign_cosign_psbt(&mut psbt, inputs.len(), |input, msg| {
+            self.sign_contract_input(input, msg, &no_extra_witness, options.cosigner, &secp)
+        })
+        .map_err(Error::from)
+        .context("failed to sign on-chain transaction")?;
+
+        let txid = psbt.unsigned_tx.compute_txid();
+        self.submit_for_cosigning(&psbt).await?;
+
+        tracing::info!(%txid, ?outpoints, "Spent contract outputs on-chain with the operator");
+
+        Ok(txid)
+    }
+
+    /// Have the operator co-sign and broadcast `psbt`.
+    async fn submit_for_cosigning(&self, psbt: &Psbt) -> Result<(), Error> {
+        let txid = psbt.unsigned_tx.compute_txid();
+
+        let error = match timeout_op(
+            self.inner.timeout,
+            self.network_client().submit_onchain_tx(psbt),
+        )
+        .await
+        {
+            Ok(Ok(broadcast)) if broadcast == txid => return Ok(()),
+            Ok(Ok(broadcast)) => Error::ad_hoc(format!(
+                "the operator reported transaction {broadcast} instead of {txid}"
+            )),
+            // The digest is checked before the request is handled.
+            Ok(Err(e)) if e.is_cosign_rejected() || e.is_server_info_changed() => {
+                // `from` keeps a changed server info recognizable to the caller.
+                return Err(Error::from(e))
+                    .context("the operator refused to co-sign the transaction");
+            }
+            Ok(Err(e)) => Error::ark_server(e),
+            Err(e) => e,
+        };
+
+        // The answer got lost or doesn't tell, but the chain may.
+        let found = timeout_op(self.inner.timeout, self.blockchain().find_tx(&txid)).await;
+        if matches!(found, Ok(Ok(Some(_)))) {
+            tracing::warn!(%txid, "Operator broadcast the transaction but reported: {error}");
+            return Ok(());
+        }
+
+        Err(error.context(Error::maybe_broadcast(txid)))
+    }
+
+    /// Pick wallet coins that pay `fee`, with the rest as change.
+    fn fund_fee(&self, fee: Amount) -> Result<FeeFunding, Error> {
+        let change_script = self.inner.wallet.get_onchain_address()?.script_pubkey();
+        // Always leave a change output that is above dust.
+        let target = fee
+            .checked_add(change_script.minimal_non_dust())
+            .ok_or_else(|| Error::ad_hoc("fee is too high"))?;
+        let selection = self
+            .inner
+            .wallet
+            .select_coins(target)
+            .context("the on-chain wallet can't pay the fee")?;
+        // Whatever is not change goes to the miner, so count the coins that are spent.
+        let change = selection
+            .selected_utxos
+            .iter()
+            .try_fold(Amount::ZERO, |acc, utxo| acc.checked_add(utxo.amount))
+            .and_then(|total| total.checked_sub(fee))
+            .ok_or_else(|| Error::ad_hoc("the on-chain wallet selected less than the fee"))?;
+
+        Ok(FeeFunding {
+            inputs: selection
+                .selected_utxos
+                .into_iter()
+                .map(|utxo| {
+                    let prevout = TxOut {
+                        value: utxo.amount,
+                        script_pubkey: utxo.address.script_pubkey(),
+                    };
+                    (utxo.outpoint, prevout)
+                })
+                .collect(),
+            change: TxOut {
+                value: change,
+                script_pubkey: change_script,
+            },
+        })
+    }
+
+    /// Refuse on-chain outputs that the server reports to carry assets.
+    ///
+    /// This is best effort: an exit must not depend on the server, so an output it doesn't report,
+    /// such as one that never was a VTXO, is not refused here.
+    async fn reject_on_chain_assets(&self, outpoints: &[OutPoint]) -> Result<(), Error> {
+        self.fetch_all_vtxos(GetVtxosRequest::new_for_outpoints(outpoints))
+            .await
+            .context("failed to fetch VTXOs")?
+            .iter()
+            .try_for_each(reject_assets)
+    }
+
+    /// An on-chain output and the tracked contract that locks it.
+    async fn on_chain_contract_output(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<(TxOut, StoredContract), Error> {
+        let tx = timeout_op(
+            self.inner.timeout,
+            self.blockchain().find_tx(&outpoint.txid),
+        )
+        .await??
+        .ok_or_else(|| {
+            Error::ad_hoc(format!(
+                "output {outpoint} is not on-chain yet: if it is a VTXO, broadcast its exit tree \
+                 first"
+            ))
+        })?;
+        let txout = usize::try_from(outpoint.vout)
+            .ok()
+            .and_then(|vout| tx.output.get(vout))
+            .cloned()
+            .ok_or_else(|| Error::ad_hoc(format!("no output {outpoint}")))?;
+
+        let stored = self
+            .tracked_contract(&txout.script_pubkey)?
+            .ok_or_else(|| {
+                Error::ad_hoc(format!(
+                    "output {outpoint} does not belong to a tracked contract"
+                ))
+            })?;
+
+        Ok((txout, stored))
+    }
+
+    /// Pick the leaf for an output of `stored`, given the wallet's keys and the co-signer's.
+    fn plan_contract_spend(
+        &self,
+        stored: &StoredContract,
+        path_ctx: PathContext,
+        options: &ContractSpendOptions<'_>,
+    ) -> Result<ContractSpendPlan, Error> {
+        let cosigner_keys = options
+            .cosigner
+            .map(ExternalSigner::public_keys)
+            .unwrap_or_default();
+        let can_sign =
+            |key: &XOnlyPublicKey| cosigner_keys.contains(key) || self.keypair_by_pk(key).is_ok();
+
+        let state = self
+            .state
+            .read()
+            .map_err(|_| Error::ad_hoc("client server state lock poisoned"))?;
+        let manager = state
+            .contract_manager
+            .lock()
+            .map_err(|_| Error::ad_hoc("contract manager lock poisoned"))?;
+        manager.contract_spend(stored, &can_sign, path_ctx)
     }
 
     fn tracked_contract(&self, script: &ScriptBuf) -> Result<Option<StoredContract>, Error> {
