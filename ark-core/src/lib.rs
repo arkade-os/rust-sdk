@@ -23,6 +23,7 @@ pub mod script;
 pub mod send;
 pub mod server;
 pub mod tree_tx_output_script;
+pub mod unified_htlc;
 pub mod unilateral_exit;
 pub mod vhtlc;
 pub mod vtxo;
